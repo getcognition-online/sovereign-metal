@@ -1,0 +1,21 @@
+# Python compilation artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS artifacts
+.DS_Store
+.ipynb_checkpoints/
+
+# Distribution & Build folders
+build/
+dist/
+*.egg-info/
+
+# Local virtual environments
+.venv/
+venv/
+env/
+
+# Model cache fallbacks (if downloaded locally)
+sovereign_metal/models/
