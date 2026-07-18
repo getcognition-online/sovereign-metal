@@ -54,5 +54,14 @@ python examples/benchmark_advection.py
 
 ---
 
+## 🤝 Acknowledgements & Credits
+
+We stand on the shoulders of giants. A sincere thank you to:
+*   **The SentenceTransformers Team:** For developing the incredibly efficient `all-MiniLM-L6-v2` model weights architecture.
+*   **Hugging Face / Rust Tokenizers Team:** For building the blazingly fast tokenization library that powers our input pipeline.
+*   **Apple Metal Team:** For providing the hardware-native GPGPU framework that makes continuous cognitive advection possible.
+
+---
+
 ## ⚜️ License
 MIT License. Crafted for the GPGPU developer community.
