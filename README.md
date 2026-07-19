@@ -20,7 +20,7 @@ A zero-dependency, high-throughput Python-to-Metal GPGPU advection engine and lo
 ## 📐 Mathematical Framework
 
 ### Toroidal Fluid Dynamics (Soliton Advection)
-The advection advects a continuous scalar field $S$ through a density field $\rho$ on a conjoined toroidal manifold:
+The advection advects a continuous scalar field $S$ through a density field $\rho$ on a continuous toroidal manifold:
 
 $$\frac{\partial S}{\partial t} = -\nu \nabla^2 S - \alpha (\nabla \rho) \cdot \nabla S + \kappa |S|^2 S$$
 
