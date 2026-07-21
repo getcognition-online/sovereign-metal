@@ -47,8 +47,8 @@ using namespace metal;
 // Inline utility: power-of-2 toroidal wrap using uint ALU overflow
 // mask = dim - 1 (requires dim to be power of 2)
 // ============================================================================
-inline uint torus_prev(uint x, uint dim) { return (x == 0) ? (dim - 1) : (x - 1); }
-inline uint torus_next(uint x, uint dim) { return (x + 1) % dim; }
+inline uint torus_prev(uint x, uint dim) { return (x - 1) & (dim - 1); }
+inline uint torus_next(uint x, uint dim) { return (x + 1) & (dim - 1); }
 
 struct TorusConfig {
     uint3 grid_shape;
@@ -228,21 +228,21 @@ kernel void causal_resonance(
     uint H = grid_shape.y;
 
     uint src_y = src_idx / W;
-    uint src_x = src_idx % W;
+    uint src_x = src_idx & (W - 1);
     uint tgt_y = tgt_idx / W;
-    uint tgt_x = tgt_idx % W;
+    uint tgt_x = tgt_idx & (W - 1);
 
     // Wrapped vector from source to target
     int dy = (int)tgt_y - (int)src_y;
     int dx = (int)tgt_x - (int)src_x;
 
     // Apply toroidal wrapping constraint
-    dy = (dy + (int)H + (int)H/2) % (int)H - (int)H/2;
-    dx = (dx + (int)W + (int)W/2) % (int)W - (int)W/2;
+    dy = ((dy + (int)H + (int)H/2) & ((int)H - 1)) - (int)H/2;
+    dx = ((dx + (int)W + (int)W/2) & ((int)W - 1)) - (int)W/2;
 
     // Project forward from target
-    uint next_y = ((int)tgt_y + dy + (int)H) % (int)H;
-    uint next_x = ((int)tgt_x + dx + (int)W) % (int)W;
+    uint next_y = ((int)tgt_y + dy + (int)H) & ((int)H - 1);
+    uint next_x = ((int)tgt_x + dx + (int)W) & ((int)W - 1);
 
     uint next_pos = d_idx * area + (next_y * W + next_x);
     float v_next = (float)velocity[next_pos] + feedback;
@@ -406,7 +406,7 @@ kernel void sovereign_mapping(
     uint offset   = d_offsets[node_id];
 
     // [SOVEREIGN 5D] Calculate target depth with toroidal wrap
-    uint target_d = (offset + v_idx) % D;
+    uint target_d = (offset + v_idx) & (D - 1);
 
     uint state_pos = target_d * area + flat_idx;
     uint vec_pos   = node_id * V + v_idx;
@@ -463,9 +463,9 @@ kernel void gss_riemannian_weights(
     float beta  = params.y;
     float gamma = params.z;
 
-    uint x_r = (gid.x + 1) % W;
-    uint y_d = (gid.y + 1) % H;
-    uint z_f = (gid.z + 1) % D;
+    uint x_r = (gid.x + 1) & (W - 1);
+    uint y_d = (gid.y + 1) & (H - 1);
+    uint z_f = (gid.z + 1) & (D - 1);
 
     float dh_x = (float)state[gid.z * area + gid.y * W + x_r] - (float)state[base_idx];
     float dh_y = (float)state[gid.z * area + y_d * W + gid.x] - (float)state[base_idx];
@@ -505,7 +505,7 @@ kernel void circular_convolution_fft(
 
         // Toroidal Shift Phase Embedding (Phi)
         float S = (float)state[base_idx];
-        float phi = filter[gid.z % 256]; // Simulate frequency domain filter
+        float phi = filter[gid.z & 255]; // Simulate frequency domain filter
 
         float S_next = S * cos(phi) - S * sin(phi);
         if (!(S_next >= -30.0f && S_next <= 30.0f)) S_next = 0.0f;
@@ -696,7 +696,7 @@ kernel void enforce_tensor_symmetry(
     // Interpretation: Interpret gid.z as the linear index in the 32x32 tensor
     // gid.z = i * 32 + j
     uint i = gid.z / 32;
-    uint j = gid.z % 32;
+    uint j = gid.z & 31;
 
     if (gid.x >= W || gid.y >= H || i >= j || i >= 32 || j >= 32) return;
 
@@ -1177,7 +1177,7 @@ kernel void crystallization_telemetry(
         local_joules += val_sq * 1.60218e-19f; // Scaled to eV/Joules physical reference
 
         // 4. Trajectory Digest (Spatial phase parity check)
-        local_digest += val * (float)(i % D);
+        local_digest += val * (float)(i & (D - 1));
     }
 
     // Write localized accumulations into threadgroup scratchpad
