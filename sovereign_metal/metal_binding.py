@@ -71,6 +71,7 @@ class MetalEngine:
             raise RuntimeError("Metal is not supported on this device.")
 
         if kernel_path is None:
+            # Open Source Baseline Kernel Suite (stable release package)
             kernel_path = os.path.join(os.path.dirname(__file__), "kernels.metal")
 
         self.command_queue = self.device.newCommandQueue()
@@ -94,6 +95,7 @@ class MetalEngine:
         self.ff_contrast_buf = None
         self.fft_filter_buf = None
         self._last_command_buffer = None
+        self.vel_accum_buf = None  # [P3 FIX] Float32 accumulator for race-free causal_resonance
 
         # [SOVEREIGN OPTIMIZATION] Hash tracking for zero-copy skip
         self._last_hashes = {}
@@ -159,27 +161,35 @@ class MetalEngine:
             Metal.MTLResourceStorageModeShared,
         )
 
-        # ── [PHASE 3.0] Load Enhanced Kernel Suite ─────────────────────
-        self._enhanced_lib = None
-        kernel_dir = os.path.dirname(kernel_path)
-        enhanced_path = os.path.join(kernel_dir, "kernels_enhanced.metal")
-        if os.path.exists(enhanced_path):
-            self._load_enhanced_kernels(enhanced_path)
+        # ── [SOVEREIGN UNIFIED] Enhanced kernel suite ─────────────────────
+        # When using sovereign_kernels.metal, all enhanced kernels are already
+        # in the primary library. Set _enhanced_lib to the same library so that
+        # metal_enhanced.py consumers (which do _enhanced_lib.newFunctionWithName_)
+        # can find their kernels without a separate compilation pass.
+        if hasattr(self, '_unified_lib') and self._unified_lib is not None:
+            self._enhanced_lib = self._unified_lib
+            logger.info("[Metal] Enhanced kernels served from unified sovereign library")
         else:
-            # Fallback: check the substrate directory (kernels_enhanced.metal lives here)
-            fallback = os.path.join(
-                os.path.dirname(os.path.dirname(kernel_dir)),
-                "substrate/kernels_enhanced.metal",
-            )
-            if os.path.exists(fallback):
-                logger.info(
-                    f"[Metal] Found enhanced kernels at fallback path: {fallback}"
-                )
-                self._load_enhanced_kernels(fallback)
+            # Fallback: separate enhanced kernel file loading (legacy path)
+            self._enhanced_lib = None
+            kernel_dir = os.path.dirname(kernel_path)
+            enhanced_path = os.path.join(kernel_dir, "kernels_enhanced.metal")
+            if os.path.exists(enhanced_path):
+                self._load_enhanced_kernels(enhanced_path)
             else:
-                logger.warning(
-                    f"[Metal] Enhanced kernels not found at {enhanced_path} or {fallback}"
+                fallback = os.path.join(
+                    os.path.dirname(os.path.dirname(kernel_dir)),
+                    "substrate/kernels_enhanced.metal",
                 )
+                if os.path.exists(fallback):
+                    logger.info(
+                        f"[Metal] Found enhanced kernels at fallback path: {fallback}"
+                    )
+                    self._load_enhanced_kernels(fallback)
+                else:
+                    logger.warning(
+                        f"[Metal] Enhanced kernels not found at {enhanced_path} or {fallback}"
+                    )
 
         # ── [PHASE 3.0] Initialize Enhanced Subsystems (lazy) ─────────
         self._enhanced_subsystems_ready = False
@@ -268,6 +278,9 @@ class MetalEngine:
         if error:
             raise RuntimeError(f"Metal Kernel Compilation Error: {error}")
 
+        # [SOVEREIGN UNIFIED] Store library reference for enhanced subsystem reuse
+        self._unified_lib = library
+
         def make_pso(name):
             func = library.newFunctionWithName_(name)
             if not func:
@@ -279,19 +292,23 @@ class MetalEngine:
                 raise RuntimeError(f"PSO Error ({name}): {err}")
             return pso
 
-        def make_pso_from_lib(lib, name):
-            func = lib.newFunctionWithName_(name)
+        def try_make_pso(name):
+            """Optional PSO — returns None if function not found (graceful fallback)."""
+            func = library.newFunctionWithName_(name)
             if not func:
-                raise RuntimeError(f"Function not found in turbovec lib: {name}")
+                return None
             pso, err = self.device.newComputePipelineStateWithFunction_error_(
                 func, None
             )
             if err:
-                raise RuntimeError(f"PSO Error ({name}): {err}")
+                logger.warning(f"PSO Error ({name}): {err}")
+                return None
             return pso
 
+        # ── Core TFD Physics ──────────────────────────────────────────────
         self.soliton_pso = make_pso("soliton_pulse")
         self.causal_pso = make_pso("causal_resonance")
+        self.causal_apply_pso = try_make_pso("causal_resonance_apply")  # [P3 FIX]
         self.resonance_pso = make_pso("resonance_3d")
         self.mapping_pso = make_pso("sovereign_mapping")
         self.audit_pso = make_pso("spectral_manifold_audit")
@@ -303,38 +320,54 @@ class MetalEngine:
         self.symmetry_pso = make_pso("enforce_tensor_symmetry")
         self.div_free_pso = make_pso("divergence_free_relaxation")
         self.tfrag_pso = make_pso("tfrag_resonance")
+        self.tfrag_reduce_pso = make_pso("tfrag_reduce")
         self.norms_pso = make_pso("compute_norms")
         self.hir_pso = make_pso("hir_sampling")
         self.legacy_audit_pso = make_pso("spectral_audit")
         self.geodesic_pso = make_pso("geodesic_tracing")
         self.telemetry_pso = make_pso("crystallization_telemetry")
 
-        # sentence-transformer PSOs (Turbo Quant FP16)
+        # ── Sentence-Transformer PSOs (Turbo Quant FP16) ──────────────────
         self.trans_embed_pso = make_pso("transformer_embeddings")
         self.trans_attn_pso = make_pso("transformer_self_attention")
         self.trans_ffn1_pso = make_pso("transformer_ffn_layer1")
         self.trans_ffn2_pso = make_pso("transformer_ffn_layer2")
         self.trans_pool_pso = make_pso("transformer_mean_pooling")
 
-        # TurboVec GPU Search PSOs (loaded from separate kernel file)
-        tv_path = path.replace("kernels.metal", "turbovec_search.metal")
-        if os.path.exists(tv_path):
-            with open(tv_path, "r") as f:
-                tv_source = f.read()
-            tv_library, tv_error = self.device.newLibraryWithSource_options_error_(
-                tv_source, options, None
-            )
-            if not tv_error:
-                self.turbovec_search_pso = make_pso_from_lib(
-                    tv_library, "turbovec_search"
-                )
-                self.turbovec_topk_pso = make_pso_from_lib(tv_library, "turbovec_topk")
-                logger.info("⚡ [TurboVec] GPU search kernels loaded.")
-            else:
-                logger.warning(f"⚠️ [TurboVec] Kernel compile error: {tv_error}")
-                self.turbovec_search_pso = None
+        # ── TurboVec GPU Search PSOs ──────────────────────────────────────
+        # [SOVEREIGN UNIFIED] Try loading from unified library first
+        self.turbovec_search_pso = try_make_pso("turbovec_search")
+        self.turbovec_topk_pso = try_make_pso("turbovec_topk")
+        if self.turbovec_search_pso:
+            logger.info("⚡ [TurboVec] GPU search kernels loaded from unified library.")
         else:
-            self.turbovec_search_pso = None
+            # Fallback: load from separate turbovec_search.metal
+            tv_path = path.replace("sovereign_kernels.metal", "turbovec_search.metal")
+            if not os.path.exists(tv_path):
+                tv_path = path.replace("kernels.metal", "turbovec_search.metal")
+            if os.path.exists(tv_path):
+                with open(tv_path, "r") as f:
+                    tv_source = f.read()
+                tv_library, tv_error = self.device.newLibraryWithSource_options_error_(
+                    tv_source, options, None
+                )
+                if not tv_error:
+                    func = tv_library.newFunctionWithName_("turbovec_search")
+                    if func:
+                        pso, err = self.device.newComputePipelineStateWithFunction_error_(func, None)
+                        self.turbovec_search_pso = pso if not err else None
+                    func = tv_library.newFunctionWithName_("turbovec_topk")
+                    if func:
+                        pso, err = self.device.newComputePipelineStateWithFunction_error_(func, None)
+                        self.turbovec_topk_pso = pso if not err else None
+                    if self.turbovec_search_pso:
+                        logger.info("⚡ [TurboVec] GPU search kernels loaded from separate file.")
+                else:
+                    logger.warning(f"⚠️ [TurboVec] Kernel compile error: {tv_error}")
+
+        # Log unified compilation success
+        if 'sovereign_kernels' in path:
+            logger.info("🔱 [Sovereign] Unified kernel library compiled (single-pass PSO init)")
 
     def _get_buffer(self, data: np.ndarray, current_buf, key: str):
         size = data.nbytes
@@ -656,9 +689,12 @@ class MetalEngine:
             encoder.endEncoding()
             command_buffer.commit()
 
-            # [HARDENING] Wait for completion to let WindowServer breathe
+            # [HARDENING] Wait for completion to let WindowServer & mouse compositor breathe
             if throttle or i == steps - 1:
                 command_buffer.waitUntilCompleted()
+                if throttle:
+                    import time
+                    time.sleep(0.001)  # Yield CPU/GPU scheduler slice to WindowServer UI compositor
                 if hasattr(self, "telemetry_pso") and self.telemetry_pso:
                     telemetry_payload = self.dispatch_telemetry_capture()
                     logger.debug(f"[Crystallization Audit] {telemetry_payload}")
@@ -904,7 +940,12 @@ class MetalEngine:
         dt: float,
         weight: float,
     ):
-        """[SOVEREIGN RESONANCE] Dispatches the GPGPU causal graph update."""
+        """[SOVEREIGN RESONANCE] Dispatches the GPGPU causal graph update.
+
+        [P3 FIX] Uses atomic float32 accumulation buffer to prevent data races
+        when multiple edges target the same node. A companion kernel
+        (causal_resonance_apply) flushes the accumulator into velocity.
+        """
         if len(sources) == 0:
             return
 
@@ -923,6 +964,17 @@ class MetalEngine:
         dim_buf = struct.pack("I", self.d)
         grid_buf = struct.pack("II", self.w, self.h)
 
+        # [P3 FIX] Allocate float32 accumulation buffer if not present or wrong size
+        total_elements = self.d * self.h * self.w
+        accum_size = total_elements * 4  # float32
+        if self.vel_accum_buf is None or self.vel_accum_buf.length() != accum_size:
+            self.vel_accum_buf = self.device.newBufferWithLength_options_(
+                accum_size, Metal.MTLResourceStorageModeShared
+            )
+            # Zero-initialize the accumulation buffer
+            import ctypes
+            ctypes.memset(self.vel_accum_buf.contents(), 0, accum_size)
+
         command_buffer = self.command_queue.commandBuffer()
         encoder = command_buffer.computeCommandEncoder()
         encoder.setComputePipelineState_(self.causal_pso)
@@ -936,12 +988,28 @@ class MetalEngine:
         encoder.setBytes_length_atIndex_(weight_buf, 4, 6)
         encoder.setBytes_length_atIndex_(dim_buf, 4, 7)
         encoder.setBytes_length_atIndex_(grid_buf, 8, 8)
+        encoder.setBuffer_offset_atIndex_(self.vel_accum_buf, 0, 9)  # [P3] Accumulator
 
         # Threadgrid: (num_edges, dimensions)
         threadgroup_size = Metal.MTLSize(16, 16, 1)
         grid_size = Metal.MTLSize((len(sources) + 15) // 16, (self.d + 15) // 16, 1)
         encoder.dispatchThreadgroups_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
+
+        # [P3 FIX] Dispatch companion kernel to flush accumulator into velocity
+        if self.causal_apply_pso is not None:
+            encoder2 = command_buffer.computeCommandEncoder()
+            encoder2.setComputePipelineState_(self.causal_apply_pso)
+            encoder2.setBuffer_offset_atIndex_(self.vel_buf, 0, 0)
+            encoder2.setBuffer_offset_atIndex_(self.vel_accum_buf, 0, 1)
+            total_buf = struct.pack("I", total_elements)
+            encoder2.setBytes_length_atIndex_(total_buf, 4, 2)
+
+            apply_grid = Metal.MTLSize(total_elements, 1, 1)
+            apply_tg = Metal.MTLSize(min(256, total_elements), 1, 1)
+            encoder2.dispatchThreads_threadsPerThreadgroup_(apply_grid, apply_tg)
+            encoder2.endEncoding()
+
         command_buffer.commit()
         self._last_command_buffer = command_buffer
 
@@ -1008,15 +1076,22 @@ class MetalEngine:
             q32.tobytes(), q32.nbytes, Metal.MTLResourceStorageModeShared
         )
 
-        # [O1 FIX] Buffer is (H, W) — kernel writes H*W values, not D*H*W.
-        # This reduces output from 2GB to 2MB, eliminating the CPU max bottleneck.
-        n_outcomes = self.h * self.w
-        size = n_outcomes * 4  # float32
-        if not hasattr(self, "_tfrag_outcomes_buf") or self._tfrag_outcomes_buf.length() != size:
+        n_outcomes_3d = self.d * self.h * self.w
+        size_3d = n_outcomes_3d * 2  # half-16 TurboQuant
+        if not hasattr(self, "_tfrag_outcomes_buf") or self._tfrag_outcomes_buf.length() != size_3d:
             self._tfrag_outcomes_buf = self.device.newBufferWithLength_options_(
-                size, Metal.MTLResourceStorageModeShared
+                size_3d, Metal.MTLResourceStorageModeShared
             )
         outcomes_buf = self._tfrag_outcomes_buf
+
+        # Allocate 2D reduction buffer (H, W) in half-16
+        n_outcomes_2d = self.h * self.w
+        size_2d = n_outcomes_2d * 2
+        if not hasattr(self, "_tfrag_reduced_buf") or self._tfrag_reduced_buf.length() != size_2d:
+            self._tfrag_reduced_buf = self.device.newBufferWithLength_options_(
+                size_2d, Metal.MTLResourceStorageModeShared
+            )
+        reduced_buf = self._tfrag_reduced_buf
 
         config_buf = struct.pack("IIII", self.w, self.h, self.d, 1)
         winding_val = struct.pack(
@@ -1024,9 +1099,10 @@ class MetalEngine:
         )
 
         command_buffer = self.command_queue.commandBuffer()
+        
+        # 1. 3D Compute Pass
         encoder = command_buffer.computeCommandEncoder()
         encoder.setComputePipelineState_(self.tfrag_pso)
-
         encoder.setBuffer_offset_atIndex_(self.state_buf, 0, 0)
         encoder.setBuffer_offset_atIndex_(query_buf, 0, 1)
         encoder.setBuffer_offset_atIndex_(self.windings_buf, 0, 2)
@@ -1034,18 +1110,31 @@ class MetalEngine:
         encoder.setBytes_length_atIndex_(config_buf, 16, 4)
         encoder.setBytes_length_atIndex_(winding_val, 8, 5)
 
-        # [O1 FIX] 2D grid: (W, H) threads — kernel loops D internally (uint2 gid).
-        # Was: MTLSize(D, H, W) = 536M threads. Now: MTLSize(W, H) = 524K threads (1024x faster).
-        grid_size = Metal.MTLSize(self.w, self.h, 1)
-        threadgroup_size = Metal.MTLSize(16, 16, 1)
-
-        encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
+        grid_size_3d = Metal.MTLSize(self.w, self.h, self.d)
+        threadgroup_size_3d = (
+            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(16, 16, 1)
+        )
+        encoder.dispatchThreads_threadsPerThreadgroup_(grid_size_3d, threadgroup_size_3d)
         encoder.endEncoding()
+
+        # 2. 2D Reduction Pass (Top-K GPU preparation)
+        encoder2 = command_buffer.computeCommandEncoder()
+        encoder2.setComputePipelineState_(self.tfrag_reduce_pso)
+        encoder2.setBuffer_offset_atIndex_(outcomes_buf, 0, 0)
+        encoder2.setBuffer_offset_atIndex_(reduced_buf, 0, 1)
+        encoder2.setBytes_length_atIndex_(config_buf, 16, 2)
+
+        grid_size_2d = Metal.MTLSize(self.w, self.h, 1)
+        threadgroup_size_2d = Metal.MTLSize(16, 16, 1)
+        encoder2.dispatchThreads_threadsPerThreadgroup_(grid_size_2d, threadgroup_size_2d)
+        encoder2.endEncoding()
+
         command_buffer.commit()
         command_buffer.waitUntilCompleted()
 
-        ptr = outcomes_buf.contents().as_buffer(size)
-        return np.frombuffer(ptr, dtype=np.float32).copy().reshape(self.h, self.w)
+        # Return the 2D reduced buffer in float16, expanding to float32 for Python
+        ptr = reduced_buf.contents().as_buffer(size_2d)
+        return np.frombuffer(ptr, dtype=np.float16).astype(np.float32).copy().reshape(self.h, self.w)
 
     def dispatch_mapping(
         self,

@@ -309,7 +309,7 @@ kernel void tfrag_resonance(
     device const half* state           [[buffer(0)]],
     device const float* query          [[buffer(1)]],
     device const int2* node_windings   [[buffer(2)]],
-    device float* outcomes             [[buffer(3)]],   // (D, H, W) — 3D output, no depth aggregation
+    device half* outcomes             [[buffer(3)]],   // (D, H, W) — 3D output, no depth aggregation
     device const uint4 &config         [[buffer(4)]],   // (W, H, D, T)
     device const int2 &current_winding [[buffer(5)]],   // (Y, X)
     uint3 gid [[thread_position_in_grid]]                // (d, h, w) — 3D grid
@@ -1210,4 +1210,31 @@ kernel void crystallization_telemetry(
         scalar_out[2] = shared_joules[0];
         scalar_out[3] = shared_digest[0];
     }
+}
+
+// [TFRAG REDUCE] 3D to 2D Reduction in Half-16 (TurboQuant)
+kernel void tfrag_reduce(
+    device const half* outcomes3d      [[buffer(0)]],
+    device half* outcomes2d            [[buffer(1)]],
+    device const uint4 &config         [[buffer(2)]],   // (W, H, D, 0)
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint W = config.x;
+    uint H = config.y;
+    uint D = config.z;
+
+    uint w = gid.x;
+    uint h = gid.y;
+
+    if (w >= W || h >= H) return;
+
+    uint area = W * H;
+    float sum = 0.0; // Accumulate in float to prevent half-16 overflow
+
+    for (uint d = 0; d < D; d++) {
+        sum += (float)outcomes3d[d * area + h * W + w];
+    }
+    
+    // Store back as half-16 TurboQuant!
+    outcomes2d[h * W + w] = (half)sum;
 }
