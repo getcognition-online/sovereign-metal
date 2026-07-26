@@ -72,7 +72,7 @@ class MetalEngine:
 
         if kernel_path is None:
             # Open Source Baseline Kernel Suite (stable release package)
-            kernel_path = os.path.join(os.path.dirname(__file__), "kernels.metal")
+            kernel_path = os.path.join(os.path.dirname(__file__), "sovereign_kernels.metal")
 
         self.command_queue = self.device.newCommandQueue()
         self._load_kernels(kernel_path)
@@ -368,6 +368,50 @@ class MetalEngine:
         # Log unified compilation success
         if 'sovereign_kernels' in path:
             logger.info("🔱 [Sovereign] Unified kernel library compiled (single-pass PSO init)")
+
+    def allocate_gpu_buffer(self, file_path: str, size_bytes: int):
+        import os
+        buf = self.device.newBufferWithLength_options_(size_bytes, Metal.MTLResourceStorageModeShared)
+        if not buf:
+            raise MemoryError(f"Failed to allocate MTLBuffer of size: {size_bytes}")
+        
+        if os.path.exists(file_path):
+            fd = os.open(file_path, os.O_RDONLY)
+            try:
+                mv = buf.contents().as_buffer(size_bytes)
+                bytes_read = 0
+                # memoryview supports slice assignment from bytes
+                while bytes_read < size_bytes:
+                    chunk_size = min(size_bytes - bytes_read, 1024 * 1024 * 16)
+                    chunk = os.read(fd, chunk_size)
+                    if not chunk:
+                        break
+                    mv[bytes_read:bytes_read+len(chunk)] = chunk
+                    bytes_read += len(chunk)
+            finally:
+                os.close(fd)
+        return buf
+
+    def get_numpy_view(self, buf, shape: tuple, dtype):
+        import numpy as np
+        # get size bytes from numpy dtype and shape
+        size_bytes = int(np.prod(shape) * np.dtype(dtype).itemsize)
+        mv = buf.contents().as_buffer(size_bytes)
+        arr = np.frombuffer(mv, dtype=dtype).reshape(shape)
+        return arr
+
+    def flush_gpu_buffer(self, buf, file_path: str, size_bytes: int):
+        import os
+        mv = buf.contents().as_buffer(size_bytes)
+        fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        try:
+            bytes_written = 0
+            while bytes_written < size_bytes:
+                chunk = mv[bytes_written:bytes_written+1024*1024*16]
+                n = os.write(fd, chunk)
+                bytes_written += n
+        finally:
+            os.close(fd)
 
     def _get_buffer(self, data: np.ndarray, current_buf, key: str):
         size = data.nbytes

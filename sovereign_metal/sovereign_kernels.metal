@@ -613,7 +613,9 @@ kernel void sovereign_mapping(
     uint state_pos = target_d * area + flat_idx;
     uint vec_pos   = node_id * V + v_idx;
 
-    state[state_pos] = (half)vectors[vec_pos];
+    float val = vectors[vec_pos];
+    if (!(val >= -30000.0f && val <= 30000.0f)) val = 0.0f;
+    state[state_pos] = (half)val;
 }
 
 // Compute Norms Kernel — L2 norm per (H, W) cell across the D dimension
@@ -1004,6 +1006,7 @@ kernel void transformer_embeddings(
     for (int d = 0; d < 384; d++) {
         float x_norm = (x[d] - mean) * inv_std;
         float y = x_norm * (float)ln_weight[d] + (float)ln_bias[d];
+        if (!(y >= -30000.0f && y <= 30000.0f)) y = 0.0f;
         output[gid * 384 + d] = (half)y;
     }
 }
@@ -1152,6 +1155,7 @@ kernel void transformer_self_attention(
     for (int d = 0; d < 384; d++) {
         float x_norm = (next_x[d] - mean) * inv_std;
         float y = x_norm * (float)ln_weight[d] + (float)ln_bias[d];
+        if (!(y >= -30000.0f && y <= 30000.0f)) y = 0.0f;
         output_states[gid * 384 + d] = (half)y;
     }
 }
@@ -1177,6 +1181,7 @@ kernel void transformer_ffn_layer1(
 
     // Fast GPGPU GeLU activation
     float gelu = sum * 0.5f * (1.0f + tanh(0.79788456f * (sum + 0.044715f * sum * sum * sum)));
+    if (!(gelu >= -30000.0f && gelu <= 30000.0f)) gelu = 0.0f;
 
     inter_states[i * 1536 + k] = (half)gelu;
 }
@@ -1235,6 +1240,7 @@ kernel void transformer_ffn_layer2(
     for (int d = 0; d < 384; d++) {
         float x_norm = (next_x[d] - mean) * inv_std;
         float y = x_norm * (float)ln_weight[d] + (float)ln_bias[d];
+        if (!(y >= -30000.0f && y <= 30000.0f)) y = 0.0f;
         output_states[gid * 384 + d] = (half)y;
     }
 }
@@ -1259,6 +1265,7 @@ kernel void transformer_mean_pooling(
     }
 
     float pooled = (count > 0) ? (sum / (float)count) : 0.0f;
+    if (!(pooled >= -30000.0f && pooled <= 30000.0f)) pooled = 0.0f;
     output_vector[gid] = (half)pooled;
 }
 
