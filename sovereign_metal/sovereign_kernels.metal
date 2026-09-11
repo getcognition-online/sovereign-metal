@@ -87,6 +87,8 @@ kernel void soliton_pulse(
     constant uint&  pulse_pos       [[buffer(7)]],
     device const half* rho          [[buffer(8)]],
     constant TorusConfig& config    [[buffer(9)]],
+    device const half* ext_forcing  [[buffer(10)]],
+    constant float& forcing_scale   [[buffer(11)]],
     uint3 grid_id_3d [[thread_position_in_grid]]
 ) {
     uint3 gid = uint3(0);
@@ -132,6 +134,7 @@ kernel void soliton_pulse(
 
     float S         = (float)state[base_idx];
     float local_rho = (float)rho[rho_idx];
+    float Phi       = (float)ext_forcing[base_idx] * forcing_scale;
 
     // =========================================================
     // TERM 1: DIFFUSION — Symmetric Toroidal Laplacian
@@ -176,31 +179,63 @@ kernel void soliton_pulse(
     float advection = alpha * (drho_dx * dS_dx + drho_dy * dS_dy + drho_dz * dS_dz);
 
     // =========================================================
-    // TERM 3: SOLITON — Non-linear self-reinforcement
-    //   S³ term creates a self-focusing, particle-like wave packet.
-    //   Prevents arbitrary diffusion: strong signals stay strong.
-    //   kappa = 0.15 standard.
+    // TERM 3: ANISOTROPIC (SEMANTIC) ABSORPTION
+    //   Instead of crushing all high-amplitude vectors equally,
+    //   we calculate the local structural divergence (gradient magnitude).
+    //   If gradient is low (redundant mode collapse / echo chamber),
+    //   absorption is maximal (1.0). If high (novel structure), it drops.
     // =========================================================
-    float non_linear = kappa * S * S * S;
+    float grad_mag_sq = dS_dx*dS_dx + dS_dy*dS_dy + dS_dz*dS_dz;
+    float anisotropic_gate = 1.0f / (1.0f + 10.0f * grad_mag_sq);
+    float non_linear = kappa * anisotropic_gate * clamp(S * S * S, -100.0f, 100.0f);
+
+    // =========================================================
+    // TERM 4: SYMPLECTIC EXCHANGE (True Dimensional Rotation)
+    //   Splits D=1024 into P (0..511) and Q (512..1023).
+    //   Applies Hamiltonian cross-interaction: dQ/dt = P, dP/dt = -Q.
+    // =========================================================
+    uint half_D = config.grid_shape.z / 2;
+    uint partner_d = (gid.z < half_D) ? (gid.z + half_D) : (gid.z - half_D);
+    uint partner_idx = partner_d * area + gid.y * W + gid.x;
+    float partner_S = (float)state[partner_idx];
+    
+    // [CRITICAL STABILITY FIX]: Explicit Euler integration for an undamped harmonic 
+    // oscillator causes energy growth by (1 + dt^2) per step. We MUST scale the coupling
+    // (J_coupling = 0.001) so the cubic absorption can easily outpace the synthetic growth.
+    float J_coupling = 0.001f;
+    float symplectic_cross = (gid.z < half_D) ? (-J_coupling * partner_S) : (J_coupling * partner_S);
+
+    // =========================================================
+    // TERM 5: GENERATIVE FORCING (Satiation-Gated Injection)
+    //   Injects external cognitive flux (Phi) but clamped softly
+    //   by the local capacity M to guarantee global L^2 absorption bounds.
+    // =========================================================
+    float M = 100.0f; // saturation limit
+    float gate = 1.0f - fast::clamp((S * S) / (M * M), 0.0f, 1.0f);
+    float gated_forcing = Phi * gate;
 
     // =========================================================
     // VELOCITY UPDATE (kinetic field — scalar per mode element)
-    //   v accumulates: diffusion + advection + soliton stabilizer
+    //   v accumulates: diffusion + advection + soliton stabilizer + NESS
     //   damping = 0.98: slight energy loss per step (prevents runaway)
     // =========================================================
     float v = (float)velocity[base_idx];
 
     v += (speed * local_rho * laplacian   // diffusion (fluid)
           + advection                      // transport (flow direction)
-          + non_linear                     // soliton (stability)
+          + non_linear                     // anisotropic sink (stability)
+          + symplectic_cross               // internal 1024D rotation
+          + gated_forcing                  // NESS injection
          ) * dt;
 
     v *= damping;
     S += v * dt;
 
     // Prevent float16 overflow, Inf, or NaN propagation
-    if (!(S >= -30.0f && S <= 30.0f)) S = 0.0f;
-    if (!(v >= -30.0f && v <= 30.0f)) v = 0.0f;
+    S = clamp(S, -65000.0f, 65000.0f);
+    v = clamp(v, -65000.0f, 65000.0f);
+    if (isnan(S) || isinf(S)) S = 0.0f;
+    if (isnan(v) || isinf(v)) v = 0.0f;
 
     state[base_idx]    = (half)S;
     velocity[base_idx] = (half)v;
@@ -222,18 +257,18 @@ kernel void causal_resonance(
     device const float* strengths           [[buffer(4)]],
     device const float &dt                  [[buffer(5)]],
     device const float &weight              [[buffer(6)]],
-    device const uint &dimensions           [[buffer(7)]],
-    device const uint2 &grid_shape          [[buffer(8)]],
+    device const uint3 &grid_shape          [[buffer(8)]],
     // [P3] Accumulation buffer for race-free velocity updates (float32, same size as velocity)
     device float* vel_accum                 [[buffer(9)]],
-    uint2 gid [[thread_position_in_grid]]
+    device const uint &num_edges            [[buffer(10)]],
+    uint3 gid [[thread_position_in_grid]]
 ) {
     uint edge_id = gid.x;
     uint d_idx   = gid.y;
-    uint D    = dimensions;
+    uint D    = grid_shape.z;
     uint area = grid_shape.x * grid_shape.y;
 
-    if (d_idx >= D) return;
+    if (d_idx >= D || edge_id >= num_edges) return;
 
     uint src_idx  = sources[edge_id];
     uint tgt_idx  = targets[edge_id];
@@ -281,17 +316,55 @@ kernel void causal_resonance(
 kernel void causal_resonance_apply(
     device half* velocity                   [[buffer(0)]],
     device float* vel_accum                 [[buffer(1)]],
-    constant uint& total_elements           [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
+    device const uint* sources              [[buffer(2)]],
+    device const uint* targets              [[buffer(3)]],
+    constant uint4 &config                  [[buffer(4)]], // (W, H, D, 1)
+    constant uint& num_edges                [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
 ) {
-    if (gid >= total_elements) return;
+    if (gid.x >= num_edges || gid.y >= config.z) return;
 
-    float accumulated = vel_accum[gid];
+    uint W = config.x;
+    uint H = config.y;
+    uint D = config.z;
+    uint area = W * H;
+    uint d_idx = gid.y;
+    uint edge_id = gid.x;
+
+    uint src_idx = sources[edge_id];
+    uint tgt_idx = targets[edge_id];
+
+    // 1. Apply to Target
+    uint tgt_pos = d_idx * area + tgt_idx;
+    float accumulated = vel_accum[tgt_pos];
     if (accumulated != 0.0f) {
-        float v = (float)velocity[gid] + accumulated;
-        if (!(v >= -30.0f && v <= 30.0f)) v = 0.0f;
-        velocity[gid] = (half)v;
-        vel_accum[gid] = 0.0f;  // Reset for next pass
+        float v = (float)velocity[tgt_pos] + accumulated;
+        v = clamp(v, -65000.0f, 65000.0f);
+        if (isnan(v) || isinf(v)) v = 0.0f;
+        velocity[tgt_pos] = (half)v;
+        vel_accum[tgt_pos] = 0.0f;
+    }
+
+    // 2. Apply to Next Pos (Feedback wrap-around)
+    uint src_y = src_idx / W;
+    uint src_x = src_idx & (W - 1);
+    uint tgt_y = tgt_idx / W;
+    uint tgt_x = tgt_idx & (W - 1);
+
+    int dy = ((int)tgt_y - (int)src_y + (int)H + (int)H/2) & ((int)H - 1) - (int)H/2;
+    int dx = ((int)tgt_x - (int)src_x + (int)W + (int)W/2) & ((int)W - 1) - (int)W/2;
+
+    uint next_y = ((int)tgt_y + dy + (int)H) & ((int)H - 1);
+    uint next_x = ((int)tgt_x + dx + (int)W) & ((int)W - 1);
+    
+    uint next_pos = d_idx * area + (next_y * W + next_x);
+    float next_accum = vel_accum[next_pos];
+    if (next_accum != 0.0f) {
+        float v = (float)velocity[next_pos] + next_accum;
+        v = clamp(v, -65000.0f, 65000.0f);
+        if (isnan(v) || isinf(v)) v = 0.0f;
+        velocity[next_pos] = (half)v;
+        vel_accum[next_pos] = 0.0f;
     }
 }
 
@@ -325,66 +398,24 @@ kernel void resonance_3d(
     resonance_volume[idx] = S * Q * S * Q;
 }
 
-// Resonant Dot-Product Kernel (O(1) Semantic Search)
+// Resonant Dot-Product Kernel (O(1) Semantic Search) — 3D dispatch
 kernel void resonant_dot_product(
     device const half* state     [[buffer(0)]],
     device const float* query    [[buffer(1)]],
     device float* outcomes       [[buffer(2)]],
     device const uint4 &config   [[buffer(3)]], // (W, H, D, T)
-    uint2 gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]
 ) {
     uint W = config.x;
     uint H = config.y;
     uint D = config.z;
 
-    if (gid.x >= W || gid.y >= H) return;
-
-    float dot = 0.0f;
-    uint area = W * H;
-
-    // Dot product along the D dimension (Depth-major layout)
-    for (uint d = 0; d < D; d++) {
-        dot += (float)state[d * area + gid.y * W + gid.x] * query[d];
-    }
-
-    outcomes[gid.y * W + gid.x] = dot;
-}
-
-// [TFRAG] Geodesic Semantic Search Resonance
-kernel void tfrag_resonance(
-    device const half* state           [[buffer(0)]],
-    device const float* query          [[buffer(1)]],
-    device const int2* node_windings   [[buffer(2)]],
-    device half* outcomes             [[buffer(3)]],   // (D, H, W) — 3D output, no depth aggregation
-    device const uint4 &config         [[buffer(4)]],   // (W, H, D, T)
-    device const int2 &current_winding [[buffer(5)]],   // (Y, X)
-    uint3 gid [[thread_position_in_grid]]                // (d, h, w) — 3D grid
-) {
-    uint W = config.x;
-    uint H = config.y;
-    uint D = config.z;
-
-    uint d = gid.x;
-    uint h = gid.y;
-    uint w = gid.z;
-
-    if (d >= D || h >= H || w >= W) return;
+    if (gid.x >= W || gid.y >= H || gid.z >= D) return;
 
     uint area = W * H;
+    uint idx = gid.z * area + gid.y * W + gid.x;
 
-    // 1. Per-depth dot element
-    float S = (float)state[d * area + h * W + w];
-    float Q = (float)query[d];
-    float score = S * Q;
-
-    // 2. TFrag Traceability (Topological Alignment)
-    int2 node_w = node_windings[h * W + w];
-    int dist = abs(current_winding.x - node_w.x) + abs(current_winding.y - node_w.y);
-
-    // 3. Geodesic Weighting
-    float traceability = 1.0f / (1.0f + 0.1f * (float)dist);
-
-    outcomes[d * area + h * W + w] = score * traceability * 10000.0f;
+    outcomes[idx] = (float)state[idx] * query[gid.z];
 }
 
 
@@ -397,13 +428,12 @@ kernel void tfrag_resonance(
 kernel void spectral_audit(
     device const half* state     [[buffer(0)]],
     device float* audit_buf      [[buffer(1)]],
-    device const uint2 &grid_shape [[buffer(2)]],
-    device const uint &dimensions  [[buffer(3)]],
+    device const uint3 &grid_shape [[buffer(2)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
     uint H = grid_shape.y;
     uint W = grid_shape.x;
-    uint D = dimensions;
+    uint D = grid_shape.z;
 
     uint start_x = gid.x * 16;
     uint start_y = gid.y * 16;
@@ -434,13 +464,12 @@ kernel void spectral_audit(
 kernel void spectral_manifold_audit(
     device const half* state                [[buffer(0)]],
     device float* reduced_output            [[buffer(1)]],
-    device const uint2 &grid_shape          [[buffer(2)]],
-    device const uint  &depth               [[buffer(3)]],
+    device const uint3 &grid_shape          [[buffer(2)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
     uint W = grid_shape.x;
     uint H = grid_shape.y;
-    uint D = depth;
+    uint D = grid_shape.z;
 
     // Coarser block size (32x32) to reduce thread count and dispatch overhead
     uint block_size = 32;
@@ -490,8 +519,10 @@ kernel void fabric_clean_audit(
         uint base_idx = t * vol + gid.z * area + gid.y * W + gid.x;
         float S = (float)state[base_idx];
 
-        // Bounded Exclusion principle
-        if (abs(S) > 1000.0f || isnan(S)) {
+        // [P3 FIX] Only flag true numerical divergence (NaN or Inf).
+        // High-magnitude states (e.g. >1000) are valid during active resonance passes.
+        // float16 max is ~65504; we flag only values that have gone fully infinite or NaN.
+        if (isnan(S) || isinf(S)) {
             atomic_store_explicit(is_stable, 0, memory_order_relaxed);
         }
     }
@@ -583,26 +614,26 @@ kernel void crystallization_telemetry(
 // SECTION 6: GROUNDING & MAPPING
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// Sovereign Mapping Kernel (Native Indexing)
+// Sovereign Mapping Kernel (Native Indexing) — 3D dispatch over input space (node_id, v_idx, 1)
 kernel void sovereign_mapping(
     device half* state                [[buffer(0)]],
     device const uint* indices        [[buffer(1)]],
     device const float* vectors       [[buffer(2)]],
     device const uint* d_offsets      [[buffer(3)]],
-    device const uint2 &grid_shape    [[buffer(4)]],
-    device const uint &dimensions     [[buffer(5)]],
-    device const uint &vector_len     [[buffer(6)]],
-    uint2 gid [[thread_position_in_grid]]
+    device const uint3 &input_grid    [[buffer(4)]],  // (num_nodes, vector_len, 1)
+    device const uint3 &manifold_grid [[buffer(5)]],  // (W, H, D)
+    uint3 gid [[thread_position_in_grid]]
 ) {
     uint node_id = gid.x;
     uint v_idx   = gid.y; // index within the semantic vector
-    uint W    = grid_shape.x;
-    uint H    = grid_shape.y;
-    uint D    = dimensions;
-    uint V    = vector_len;
-    uint area = W * H;
 
-    if (v_idx >= V) return;
+    uint num_nodes = input_grid.x;
+    uint vector_len = input_grid.y;
+    uint W = manifold_grid.x;
+    uint H = manifold_grid.y;
+    uint D = manifold_grid.z;
+
+    if (node_id >= num_nodes || v_idx >= vector_len) return;
 
     uint flat_idx = indices[node_id];
     uint offset   = d_offsets[node_id];
@@ -610,8 +641,9 @@ kernel void sovereign_mapping(
     // [SOVEREIGN 5D] Calculate target depth with toroidal wrap
     uint target_d = (offset + v_idx) & (D - 1);
 
+    uint area = W * H;
     uint state_pos = target_d * area + flat_idx;
-    uint vec_pos   = node_id * V + v_idx;
+    uint vec_pos   = node_id * vector_len + v_idx;
 
     float val = vectors[vec_pos];
     if (!(val >= -30000.0f && val <= 30000.0f)) val = 0.0f;
@@ -650,13 +682,12 @@ kernel void gss_riemannian_weights(
     device const half* rho         [[buffer(1)]],
     device float* weights          [[buffer(2)]],
     device const float3 &params    [[buffer(3)]],
-    device const uint2 &grid_shape [[buffer(4)]],
-    device const uint &dimensions  [[buffer(5)]],
+    device const uint3 &grid_shape [[buffer(4)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
     uint H = grid_shape.y;
     uint W = grid_shape.x;
-    uint D = dimensions;
+    uint D = grid_shape.z;
     uint area = H * W;
 
     if (gid.x >= W || gid.y >= H || gid.z >= D) return;
@@ -678,18 +709,19 @@ kernel void gss_riemannian_weights(
 
     float dr_x = (float)rho[gid.y * W + x_r] - (float)rho[rho_idx];
     float dr_y = (float)rho[y_d * W + gid.x] - (float)rho[rho_idx];
+    float dr_z = (float)rho[z_f * area + gid.y * W + gid.x] - (float)rho[rho_idx];
 
     uint weight_offset = D * area;
     weights[0 * weight_offset + base_idx] = alpha_p * (dh_x * dh_x) + beta * (dr_x * dr_x) + gamma;
     weights[1 * weight_offset + base_idx] = alpha_p * (dh_y * dh_y) + beta * (dr_y * dr_y) + gamma;
-    weights[2 * weight_offset + base_idx] = alpha_p * (dh_z * dh_z) + gamma;
+    weights[2 * weight_offset + base_idx] = alpha_p * (dh_z * dh_z) + beta * (dr_z * dr_z) + gamma;
 }
 
 // Sovereign Tensor Symmetry Enforcement
 // Ensures S = S^T for the 1024D (32x32) tensor field at each point (H, W).
 kernel void enforce_tensor_symmetry(
     device half* state                      [[buffer(0)]],
-    device const uint2 &grid_shape          [[buffer(1)]],
+    device const uint3 &grid_shape          [[buffer(1)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
     uint W = grid_shape.x;
@@ -707,7 +739,7 @@ kernel void enforce_tensor_symmetry(
     uint idx_ji = (j * 32 + i) * area + gid.y * W + gid.x;
 
     float avg = ((float)state[idx_ij] + (float)state[idx_ji]) * 0.5f;
-    if (!(avg >= -30.0f && avg <= 30.0f)) avg = 0.0f;
+    if (isnan(avg) || isinf(avg)) avg = 0.0f;
 
     state[idx_ij] = (half)avg;
     state[idx_ji] = (half)avg;
@@ -717,12 +749,12 @@ kernel void enforce_tensor_symmetry(
 // Minimizes del_i S_ij = 0 via iterative relaxation (Laplacian smoothing).
 kernel void divergence_free_relaxation(
     device half* state                      [[buffer(0)]],
-    device const uint2 &grid_shape          [[buffer(1)]],
+    device const uint3 &grid_shape          [[buffer(1)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
     uint W = grid_shape.x;
     uint H = grid_shape.y;
-    uint D = 1024; // Standard Depth
+    uint D = grid_shape.z; // Standard Depth
     uint area = W * H;
 
     if (gid.x >= W || gid.y >= H || gid.z >= D) return;
@@ -743,7 +775,7 @@ kernel void divergence_free_relaxation(
 
     float avg = ((float)state[l] + (float)state[r] + (float)state[u] + (float)state[d_idx]) * 0.25f;
     float val = mix((float)state[c], avg, 0.1f);
-    if (!(val >= -30.0f && val <= 30.0f)) val = 0.0f;
+    if (isnan(val) || isinf(val)) val = 0.0f;
     state[c] = (half)val;
 }
 
@@ -778,7 +810,7 @@ kernel void circular_convolution_fft(
         float phi = filter[gid.z & 255]; // Simulate frequency domain filter
 
         float S_next = S * cos(phi) - S * sin(phi);
-        if (!(S_next >= -30.0f && S_next <= 30.0f)) S_next = 0.0f;
+        if (isnan(S_next) || isinf(S_next)) S_next = 0.0f;
         state[base_idx] = (half)S_next;
     }
 }
@@ -801,9 +833,10 @@ kernel void forward_forward_update(
 
     if (gid.x >= W || gid.y >= H || gid.z >= D) return;
 
-    // Integer ALU native overflow toroidal masks
+    // Integer ALU native overflow toroidal masks — all 3 axes
     uint mask_w = W - 1u;
     uint mask_h = H - 1u;
+    uint mask_d = D - 1u;
 
     uint area = W * H;
     uint vol  = area * D;
@@ -813,19 +846,23 @@ kernel void forward_forward_update(
         float S = (float)state[base_idx];
         float C = contrast_data[gid.z];
 
-        // Toroidal neighbors via ALU overflow (for spatial goodness propagation)
+        // Toroidal neighbors via ALU overflow — all 3 axes (X, Y, Z)
         uint x_l = (gid.x - 1u) & mask_w;
         uint x_r = (gid.x + 1u) & mask_w;
         uint y_u = (gid.y - 1u) & mask_h;
         uint y_d = (gid.y + 1u) & mask_h;
+        uint z_b = (gid.z - 1u) & mask_d;
+        uint z_f = (gid.z + 1u) & mask_d;
 
         float S_r = (float)state[t * vol + gid.z * area + gid.y * W + x_r];
         float S_l = (float)state[t * vol + gid.z * area + gid.y * W + x_l];
         float S_d = (float)state[t * vol + gid.z * area + y_d * W + gid.x];
         float S_u = (float)state[t * vol + gid.z * area + y_u * W + gid.x];
+        float S_f = (float)state[t * vol + z_f * area + gid.y * W + gid.x];
+        float S_b = (float)state[t * vol + z_b * area + gid.y * W + gid.x];
 
-        // Localized goodness = L2 norm of spatial neighborhood
-        float local_goodness = S*S + S_r*S_r + S_l*S_l + S_d*S_d + S_u*S_u;
+        // Localized goodness = L2 norm of full 3D spatial neighborhood
+        float local_goodness = S*S + S_r*S_r + S_l*S_l + S_d*S_d + S_u*S_u + S_f*S_f + S_b*S_b;
 
         // FF gradient: ascend goodness (positive) or descend (negative)
         float sign = is_positive ? 1.0f : -1.0f;
@@ -833,7 +870,8 @@ kernel void forward_forward_update(
         float drive = sign * (local_goodness - threshold) * S;
 
         float S_next = S + drive * dt * C;
-        if (!(S_next >= -30.0f && S_next <= 30.0f)) S_next = 0.0f;
+        S_next = clamp(S_next, -65000.0f, 65000.0f);
+        if (isnan(S_next) || isinf(S_next)) S_next = 0.0f;
         state[base_idx] = (half)S_next;
     }
 }
@@ -848,10 +886,10 @@ kernel void forward_forward_update(
 kernel void viterbi_gspnn_route(
     device const half* state           [[buffer(0)]],
     device const half* query           [[buffer(1)]],
-    device const int2* node_windings   [[buffer(2)]],
+    device const int3* node_windings   [[buffer(2)]],
     device float* resonance_volume     [[buffer(3)]],   // (D, H, W) — 3D output
     device const uint4 &config         [[buffer(4)]], // (W, H, D, T)
-    device const int2 &current_winding [[buffer(5)]], // (Y, X)
+    device const int3 &current_winding [[buffer(5)]], // (Y, X, D)
     uint3 gid [[thread_position_in_grid]]              // (w, h, d) — 3D grid
 ) {
     uint W = config.x;
@@ -870,13 +908,255 @@ kernel void viterbi_gspnn_route(
     float activity = S * Q;
     float goodness = activity * activity * 10.0f;
 
-    // [TFRAG] Topological Traceability
-    int2 node_w = node_windings[gid.y * W + gid.x];
-    int dist = abs(current_winding.x - node_w.x) + abs(current_winding.y - node_w.y);
+    // [TFRAG] Topological Traceability — per-node hypertoroidal winding distance.
+    // Windings are PER-NODE (H, W): the depth axis is the concept vector, not a
+    // spatial axis, so the node winding is read at (h, w) regardless of gid.z.
+    int3 node_w = node_windings[gid.y * W + gid.x];
+    int dist = abs(current_winding.x - node_w.x)
+             + abs(current_winding.y - node_w.y)
+             + abs(current_winding.z - node_w.z);
     float traceability = 1.0f / (1.0f + 0.1f * (float)dist);
 
     // Store Full 3D Resonant Field
     resonance_volume[idx] = goodness * traceability * 10000.0f;
+}
+
+// ── [RAM FIX] Fused viterbi scoring + stage-1 top-K ─────────────────────────────
+// Computes the GSPNN resonance score inline per (w,h) column while scanning
+// depth, and emits only the per-block top-K candidates. The full (D,H,W)
+// float32 resonance volume (~2 GiB at KTF shape) is NEVER materialized, so
+// the shared-iGPU 8 GB box keeps only the 4 GiB KTF resident. Math is
+// identical to viterbi_gspnn_route + viterbi_topk_stage1 in sequence.
+kernel void viterbi_topk_fused(
+    device const half* state             [[buffer(0)]],
+    device const half* query             [[buffer(1)]],
+    device const int3* node_windings     [[buffer(2)]],
+    device float4*       block_topk      [[buffer(3)]],
+    device const uint4 & config          [[buffer(4)]], // (W, H, D, T)
+    device const int3 &  current_winding [[buffer(5)]], // (Y, X, D)
+    uint3 gid  [[thread_position_in_grid]],
+    uint3 tid  [[thread_position_in_threadgroup]],
+    uint3 tdim [[threads_per_threadgroup]]
+) {
+    uint W = config.x, H = config.y, D = config.z;
+    uint w = gid.x, h = gid.y;
+    uint area = W * H;
+
+    // Per-column argmax over depth D, scoring inline (no volume write).
+    float best = -1e30f; int best_d = 0;
+    if (w < W && h < H) {
+        int3 node_w = node_windings[h * W + w];
+        int dist = abs(current_winding.x - node_w.x)
+                 + abs(current_winding.y - node_w.y)
+                 + abs(current_winding.z - node_w.z);
+        float traceability = 1.0f / (1.0f + 0.1f * (float)dist);
+        for (uint d = 0; d < D; d++) {
+            float S = (float)state[d * area + h * W + w];
+            float Q = (float)query[d];
+            float activity = S * Q;
+            float goodness = activity * activity * 10.0f;
+            float v = goodness * traceability * 10000.0f;
+            if (v > best) { best = v; best_d = (int)d; }
+        }
+    }
+
+    threadgroup float tg_score[256];
+    threadgroup int   tg_d[256];
+    threadgroup int   tg_cell[256];
+    uint local_idx = tid.y * tdim.x + tid.x;
+    tg_score[local_idx] = best;
+    tg_d[local_idx] = best_d;
+    tg_cell[local_idx] = (int)(h * W + w);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint K_LOCAL = 32;
+    if (local_idx == 0) {
+        uint blocks_x = (W + tdim.x - 1) / tdim.x;
+        uint block_row = gid.y / tdim.y;
+        uint block_col = gid.x / tdim.x;
+        uint block_id = block_row * blocks_x + block_col;
+        for (uint i = 0; i < K_LOCAL; i++) {
+            float mx = -1e30f; uint mx_i = 0;
+            for (uint j = 0; j < 256; j++) {
+                if (tg_score[j] > mx) { mx = tg_score[j]; mx_i = j; }
+            }
+            if (mx <= -1e30f) {
+                block_topk[block_id * K_LOCAL + i] = float4(-1e30f, -1.0f, -1.0f, -1.0f);
+            } else {
+                int cell = tg_cell[mx_i];
+                block_topk[block_id * K_LOCAL + i] = float4(
+                    mx, (float)tg_d[mx_i],
+                    (float)(cell >> 10), (float)(cell & 1023)
+                );
+                tg_score[mx_i] = -1e30f;  // remove so it isn't picked again
+            }
+        }
+    }
+}
+
+// ── GPU Top-K over the 3D viterbi resonance volume ──────────────────────────────
+// Consumes the full (D,H,W) tfrag resonance field on the GPU and returns only the
+// small list of winning (score, d, h, w) coordinates — no 2 GiB host download.
+// Stage 1: per (h,w) column argmax over D, then per-threadgroup top-K_LOCAL.
+kernel void viterbi_topk_stage1(
+    device const float* resonance_volume [[buffer(0)]],  // (D, H, W)
+    device float4*       block_topk        [[buffer(1)]],  // (num_blocks, K_LOCAL)
+    device const uint4 & config            [[buffer(2)]],  // (W, H, D, T)
+    uint3 gid  [[thread_position_in_grid]],
+    uint3 tid  [[thread_position_in_threadgroup]],
+    uint3 tdim [[threads_per_threadgroup]]
+) {
+    uint W = config.x, H = config.y, D = config.z;
+    uint w = gid.x, h = gid.y;
+    uint area = W * H;
+
+    // Per-column argmax over depth D.
+    float best = -1e30f; int best_d = 0;
+    if (w < W && h < H) {
+        for (uint d = 0; d < D; d++) {
+            float v = resonance_volume[d * area + h * W + w];
+            if (v > best) { best = v; best_d = (int)d; }
+        }
+    }
+
+    threadgroup float tg_score[256];
+    threadgroup int   tg_d[256];
+    threadgroup int   tg_cell[256];
+    uint local_idx = tid.y * tdim.x + tid.x;
+    tg_score[local_idx] = best;
+    tg_d[local_idx] = best_d;
+    tg_cell[local_idx] = (int)(h * W + w);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint K_LOCAL = 32;
+    if (local_idx == 0) {
+        uint blocks_x = (W + tdim.x - 1) / tdim.x;
+        uint block_row = gid.y / tdim.y;
+        uint block_col = gid.x / tdim.x;
+        uint block_id = block_row * blocks_x + block_col;
+        for (uint i = 0; i < K_LOCAL; i++) {
+            float mx = -1e30f; uint mx_i = 0;
+            for (uint j = 0; j < 256; j++) {
+                if (tg_score[j] > mx) { mx = tg_score[j]; mx_i = j; }
+            }
+            if (mx <= -1e30f) {
+                block_topk[block_id * K_LOCAL + i] = float4(-1e30f, -1.0f, -1.0f, -1.0f);
+            } else {
+                int cell = tg_cell[mx_i];
+                block_topk[block_id * K_LOCAL + i] = float4(
+                    mx, (float)tg_d[mx_i],
+                    (float)(cell >> 10), (float)(cell & 1023)
+                );
+                tg_score[mx_i] = -1e30f;  // remove so it isn't picked again
+            }
+        }
+    }
+}
+
+// Stage 2: single-thread global top-K merge over all block candidates.
+kernel void viterbi_topk_merge(
+    device const float4* block_topk [[buffer(0)]],  // (num_blocks*K_LOCAL,)
+    device float4*       out_topk   [[buffer(1)]],  // (K,)
+    device const uint &  K          [[buffer(2)]],
+    device const uint &  num_cand   [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]            // always 3D — only gid (0,0,0) does work
+) {
+    if (gid.x != 0u || gid.y != 0u || gid.z != 0u) return;
+    uint k = K;
+    if (k > num_cand) k = num_cand;
+    if (k > 1024) k = 1024;
+
+    threadgroup float top_score[1024];
+    threadgroup float top_d[1024];
+    threadgroup float top_h[1024];
+    threadgroup float top_w[1024];
+    for (uint i = 0; i < k; i++) { top_score[i] = -1e30f; top_d[i] = -1; top_h[i] = -1; top_w[i] = -1; }
+    float cur_min = -1e30f; uint cur_min_i = 0;
+
+    for (uint i = 0; i < num_cand; i++) {
+        float4 c = block_topk[i];
+        float v = c.x;
+        if (v > cur_min) {
+            top_score[cur_min_i] = v;
+            top_d[cur_min_i] = c.y;
+            top_h[cur_min_i] = c.z;
+            top_w[cur_min_i] = c.w;
+            cur_min = 1e30f;
+            for (uint j = 0; j < k; j++) {
+                if (top_score[j] < cur_min) { cur_min = top_score[j]; cur_min_i = j; }
+            }
+        }
+    }
+    for (uint i = 0; i < k; i++) {
+        float mx = -1e30f; uint mx_i = 0;
+        for (uint j = 0; j < k; j++) {
+            if (top_score[j] > mx) { mx = top_score[j]; mx_i = j; }
+        }
+        out_topk[i] = float4(mx, top_d[mx_i], top_h[mx_i], top_w[mx_i]);
+        top_score[mx_i] = -1e30f;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SECTION 4B: 3D HYPERTOROIDAL WINDING COMPUTATION
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// [3D WINDING] Per-node Hypertoroidal Winding Computation
+// Computes the integer winding number of each spatial node around the three
+// toroidal axes (Y = Height, X = Width, D = Depth) using the complex-phase
+// trick: z[t] = s[t] + i·s[t+1] around the closed loop. One thread per
+// (d, h, w) node; writes int3(winding_y, winding_x, winding_d).
+kernel void compute_3d_winding(
+    device const half* state          [[buffer(0)]],  // (D, H, W) C-order
+    device int3* node_windings         [[buffer(1)]],  // (H, W) C-order — per-node
+    device const uint4 &config         [[buffer(2)]],  // (W, H, D, T)
+    uint3 gid [[thread_position_in_grid]]              // (w, h, d) — always 3D, one thread per voxel
+) {
+    uint W = config.x;
+    uint H = config.y;
+    uint D = config.z;
+
+    uint w = gid.x;
+    uint h = gid.y;
+
+    if (w >= W || h >= H) return;
+
+    uint area = W * H;
+    uint node_idx = h * W + w;  // C-order index into (H, W) per-node windings
+
+    // Per-node winding: phase winding of THIS node's 1024D vector around the
+    // depth loop at fixed (h, w). The depth axis is the concept vector, so the
+    // winding of a node's vector is its topological descriptor.
+    int wind = 0;
+    {
+        uint stride = max(1u, D / 256u);
+        float phase_sum = 0.0f;
+        float prev_phase = 0.0f;
+        bool first = true;
+        for (uint z = 0; z < D; z += stride) {
+            uint z0 = z;
+            uint z1 = (z + stride) & (D - 1);
+            float re = (float)state[z0 * area + h * W + w];
+            float im = (float)state[z1 * area + h * W + w];
+            float mag = sqrt(re * re + im * im);
+            if (mag < 1e-6f) continue;
+            float phase = atan2(im, re);
+            if (!first) {
+                float dphi = phase - prev_phase;
+                if (dphi >  M_PI_F) dphi -= 2.0f * M_PI_F;
+                if (dphi < -M_PI_F) dphi += 2.0f * M_PI_F;
+                phase_sum += dphi;
+            }
+            prev_phase = phase;
+            first = false;
+        }
+        wind = (int)round(phase_sum / (2.0f * M_PI_F));
+    }
+
+    // Store the per-node winding as an int3 (16-byte stride; 4th slot is
+    // padding). The single depth-winding is broadcast to the (Y, X, D) slots so
+    // viterbi's traceability term reads a per-node topological signature.
+    node_windings[node_idx] = int3(wind, wind, wind);
 }
 
 // Maupertuis Geodesic Tracing Kernel
@@ -907,7 +1187,7 @@ kernel void geodesic_tracing(
     for (uint i = 0; i < steps; i++) {
         // Sample a spatial subset (simulating path movement)
         // [SOVEREIGN] We use a toroidal shift to simulate geodesic 'motion' through the manifold
-        uint shift = (i * 37) % area; // Pseudo-random spatial sampling
+        uint shift = (i * 37) & (area - 1); // Pseudo-random spatial sampling
         float S = (float)state[d * area + shift];
 
         // Potential V is inverse to resonance S*Q
@@ -976,13 +1256,16 @@ kernel void transformer_embeddings(
     device const int* type_ids                     [[buffer(7)]], // (seq_len)
     device half* output                            [[buffer(8)]], // (seq_len, 384)
     constant uint& seq_len                         [[buffer(9)]],
-    uint gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]          // x=token, y/z=depth tiles (always 3D)
 ) {
-    if (gid >= seq_len) return;
+    // ALU integer overflow toroidal mask — keeps token index in-bounds without branch
+    uint mask_seq = seq_len - 1u;
+    uint tok = gid.x & mask_seq;
+    if (tok >= seq_len) return;
 
-    int w_id = token_ids[gid];
-    int p_id = position_ids[gid];
-    int t_id = type_ids[gid];
+    int w_id = token_ids[tok];
+    int p_id = position_ids[tok];
+    int t_id = type_ids[tok];
 
     float x[384];
     float sum = 0.0f;
@@ -994,20 +1277,20 @@ kernel void transformer_embeddings(
         sum += x[d];
     }
 
-    float mean = sum / 384.0f;
+    float mean = sum * 0.00260416666f;
     float sq_sum = 0.0f;
     for (int d = 0; d < 384; d++) {
         float diff = x[d] - mean;
         sq_sum += diff * diff;
     }
-    float var = sq_sum / 384.0f;
+    float var = sq_sum * 0.00260416666f;
     float inv_std = 1.0f / sqrt(var + 1e-12f);
 
     for (int d = 0; d < 384; d++) {
         float x_norm = (x[d] - mean) * inv_std;
         float y = x_norm * (float)ln_weight[d] + (float)ln_bias[d];
         if (!(y >= -30000.0f && y <= 30000.0f)) y = 0.0f;
-        output[gid * 384 + d] = (half)y;
+        output[tok * 384 + d] = (half)y;
     }
 }
 
@@ -1026,9 +1309,14 @@ kernel void transformer_self_attention(
     device const int* attention_mask               [[buffer(11)]], // (seq_len)
     device half* output_states                     [[buffer(12)]], // (seq_len, 384)
     constant uint& seq_len                         [[buffer(13)]],
-    uint gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]  // x=token idx (always 3D)
 ) {
-    if (gid >= seq_len) return;
+    // ALU integer overflow toroidal mask
+    uint mask_seq = seq_len - 1u;
+    uint tok = gid.x & mask_seq;
+    if (tok >= seq_len) return;
+    // remap gid to tok for all downstream uses
+    #define gid tok
 
     // Cache local token input state to registers (384x reduction in global reads)
     float local_input[384];
@@ -1080,7 +1368,7 @@ kernel void transformer_self_attention(
                 }
                 dot += q[h][d] * k_val;
             }
-            float score = dot / 5.6568542f; // scale by sqrt(32)
+            float score = dot * 0.17677669529f; // scale by sqrt(32)
 
             // Mask padding elements
             if (attention_mask[j] == 0) {
@@ -1149,7 +1437,7 @@ kernel void transformer_self_attention(
         float diff = next_x[d] - mean;
         sq_sum += diff * diff;
     }
-    float var = sq_sum / 384.0f;
+    float var = sq_sum * 0.00260416666f;
     float inv_std = 1.0f / sqrt(var + 1e-12f);
 
     for (int d = 0; d < 384; d++) {
@@ -1160,88 +1448,118 @@ kernel void transformer_self_attention(
     }
 }
 
+// FFN Layer 1 — GENUINE 3D. grid (384, 4, seq_len). Thread (d, h, i) computes
+// inter[i, h*384 + d] — 1536 = 4 blocks × 384, all three axes real.
 kernel void transformer_ffn_layer1(
     device const half* input_states                [[buffer(0)]], // (seq_len, 384)
     device const half* ffn1_weight                 [[buffer(1)]], // (1536, 384) [PyTorch: out=1536, in=384]
     device const half* ffn1_bias                   [[buffer(2)]], // (1536,)
     device half* inter_states                      [[buffer(3)]], // (seq_len, 1536)
     constant uint& seq_len                         [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]] // (k, i) -> (1536, seq_len)
+    uint3 gid [[thread_position_in_grid]] // (d, h, i) -> 384 × 4 × seq_len
 ) {
-    uint k = gid.x;
-    uint i = gid.y;
+    uint d = gid.x;
+    uint h = gid.y;
+    uint i = gid.z;
+    if (d >= 384 || h >= 4 || i >= seq_len) return;
+    uint o = h * 384 + d; // 0..1535 output index
 
-    if (k >= 1536 || i >= seq_len) return;
-
-    float sum = (float)ffn1_bias[k];
+    float sum = (float)ffn1_bias[o];
     for (int c = 0; c < 384; c++) {
-        // NPZ weights stored as (in=384, out=1536): element at (in=c, out=k) = c * 1536 + k
-        sum += (float)input_states[i * 384 + c] * (float)ffn1_weight[c * 1536 + k];
+        // NPZ weights stored as (in=384, out=1536): element at (in=c, out=o) = c * 1536 + o
+        sum += (float)input_states[i * 384 + c] * (float)ffn1_weight[c * 1536 + o];
     }
 
     // Fast GPGPU GeLU activation
     float gelu = sum * 0.5f * (1.0f + tanh(0.79788456f * (sum + 0.044715f * sum * sum * sum)));
     if (!(gelu >= -30000.0f && gelu <= 30000.0f)) gelu = 0.0f;
 
-    inter_states[i * 1536 + k] = (half)gelu;
+    inter_states[i * 1536 + o] = (half)gelu;
 }
 
-kernel void transformer_ffn_layer2(
+// ── FFN Layer 2 (out 384 projection + residual + LayerNorm) — BARRIER-FREE ──
+// House pattern preserved: grid (HEAD_DIM, 32, seq_len) with threadgroup
+// (HEAD_DIM, 32, 1) = 1024 threads = one token's full 1024-volume.
+// ⚠️ This GPU (Intel Iris Plus 645) has NO ports for full Metal 3: SIMD-group
+// built-ins (simd_sum, simd_group_id, …) do NOT compile at any MSL language
+// version here, and threadgroup_barrier inside a 1024-thread threadgroup
+// times out (the whole GPU has only 1024 hardware threads — a barrier needs
+// co-residency). So the LN cross-dim reduction is done with the codebase's
+// own house pattern: atomic_fetch_add_explicit on a per-token global
+// accumulator (compiles fine under default MSL on this device). Two kernels:
+//   ln_clear    -> zero the per-token sum/sqsum accumulators (dispatched first)
+//   ffn2_reduce -> 1536-dot + residual -> val_out + atomic sum/sqsum
+//   ffn2_apply  -> read accumulated sum/sqsum -> LayerNorm -> output
+// The reset lives in ln_clear, NOT in apply (an apply-side reset would race
+// sibling threads still reading the accumulated value — no barrier here).
+kernel void ffn2_reduce(
     device const half* input_states                [[buffer(0)]], // (seq_len, 384) - residual source
     device const half* inter_states                [[buffer(1)]], // (seq_len, 1536)
     device const half* ffn2_weight                 [[buffer(2)]], // (384, 1536) [PyTorch: out=384, in=1536]
     device const half* ffn2_bias                   [[buffer(3)]], // (384,)
-    device const half* ln_weight                   [[buffer(4)]], // (384,)
-    device const half* ln_bias                     [[buffer(5)]], // (384,)
-    device half* output_states                     [[buffer(6)]], // (seq_len, 384)
+    device half* val_out                           [[buffer(4)]], // (seq_len, 384) un-normalized residual
+    device float* sum_buf                          [[buffer(5)]], // (seq_len) atomic accumulator
+    device float* sqsum_buf                        [[buffer(6)]], // (seq_len) atomic accumulator
     constant uint& seq_len                         [[buffer(7)]],
-    uint gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]], // (d, h, i) -> 32 × 32 × seq_len
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tptg [[threads_per_threadgroup]]
 ) {
-    if (gid >= seq_len) return;
+    uint d = gid.x;
+    uint h = gid.y;
+    uint i = gid.z;
+    if (i >= seq_len) return;
 
-    float attn_out[384];
-    for (int d = 0; d < 384; d++) {
-        attn_out[d] = (float)ffn2_bias[d];
-    }
-
-    // Process intermediate states in chunks of 256 (384x reduction in global reads)
-    for (int chunk = 0; chunk < 1536; chunk += 256) {
-        float local_inter[256];
-        for (int k = 0; k < 256; k++) {
-            local_inter[k] = (float)inter_states[gid * 1536 + chunk + k];
+    // 3D-parallel: one thread per (token, head, dim) output element.
+    if (h < 12) {
+        uint o = i * 384 + h * 32 + d;
+        float sum = (float)ffn2_bias[h * 32 + d];
+        for (int k = 0; k < 1536; k++) {
+            sum += (float)inter_states[i * 1536 + k] * (float)ffn2_weight[k * 384 + h * 32 + d];
         }
+        // Residual Add (source = pre-FFN input states); stash for the apply pass.
+        float val = (float)input_states[o] + sum;
+        val_out[o] = (half)val;
 
-        for (int d = 0; d < 384; d++) {
-            float sum = 0.0f;
-            for (int k = 0; k < 256; k++) {
-                sum += local_inter[k] * (float)ffn2_weight[(chunk + k) * 384 + d];
-            }
-            attn_out[d] += sum;
-        }
+        // Barrier-free LN accumulation (house pattern — atomic_float compiles
+        // under default MSL on the Iris 645; no threadgroup_barrier, no SIMD).
+        atomic_fetch_add_explicit((device atomic_float*)(&sum_buf[i]), val, memory_order_relaxed);
+        atomic_fetch_add_explicit((device atomic_float*)(&sqsum_buf[i]), val * val, memory_order_relaxed);
     }
+}
 
-    // Residual Add + LayerNorm
-    float sum_val = 0.0f;
-    float next_x[384];
-    for (int d = 0; d < 384; d++) {
-        next_x[d] = (float)input_states[gid * 384 + d] + attn_out[d];
-        sum_val += next_x[d];
-    }
+// FFN Layer 2 finalize: read accumulated sum/sqsum, LayerNorm (accumulators
+// were cleared by ln_clear before the reduce — no reset here, it would race).
+kernel void ffn2_apply(
+    device const half* val_out                     [[buffer(0)]], // (seq_len, 384) un-normalized residual
+    device const half* ln_weight                   [[buffer(1)]], // (384,)
+    device const half* ln_bias                     [[buffer(2)]], // (384,)
+    device float* sum_buf                          [[buffer(3)]], // (seq_len) read + reset
+    device float* sqsum_buf                        [[buffer(4)]], // (seq_len) read + reset
+    device half* output_states                     [[buffer(5)]], // (seq_len, 384)
+    constant uint& seq_len                         [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tptg [[threads_per_threadgroup]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint i = gid.z;
+    if (i >= seq_len) return;
 
-    float mean = sum_val / 384.0f;
-    float sq_sum = 0.0f;
-    for (int d = 0; d < 384; d++) {
-        float diff = next_x[d] - mean;
-        sq_sum += diff * diff;
-    }
-    float var = sq_sum / 384.0f;
+    // Accumulators were cleared by ln_clear (dispatched before the reduce).
+    float total = sum_buf[i];
+    float total_sq = sqsum_buf[i];
+    float mean = total / 384.0f;
+    float var = total_sq / 384.0f - mean * mean;
     float inv_std = 1.0f / sqrt(var + 1e-12f);
 
-    for (int d = 0; d < 384; d++) {
-        float x_norm = (next_x[d] - mean) * inv_std;
-        float y = x_norm * (float)ln_weight[d] + (float)ln_bias[d];
+    if (h < 12) {
+        uint o = i * 384 + h * 32 + d;
+        float x_norm = ((float)val_out[o] - mean) * inv_std;
+        float y = x_norm * (float)ln_weight[h * 32 + d] + (float)ln_bias[h * 32 + d];
         if (!(y >= -30000.0f && y <= 30000.0f)) y = 0.0f;
-        output_states[gid * 384 + d] = (half)y;
+        output_states[o] = (half)y;
     }
 }
 
@@ -1250,23 +1568,26 @@ kernel void transformer_mean_pooling(
     device const int* attention_mask               [[buffer(1)]], // (seq_len)
     device half* output_vector                     [[buffer(2)]], // (384,)
     constant uint& seq_len                         [[buffer(3)]],
-    uint gid [[thread_position_in_grid]] // (384)
+    uint3 gid [[thread_position_in_grid]]          // x=dim (0..383), y/z=depth tiles (always 3D)
 ) {
-    if (gid >= 384) return;
+    // ALU integer overflow toroidal mask — keeps dim in-bounds without branch
+    uint mask_dim = 383u;  // 384 - 1
+    uint dim = gid.x & mask_dim;
+    if (dim >= 384) return;
 
     float sum = 0.0f;
     int count = 0;
 
     for (uint i = 0; i < seq_len; i++) {
         if (attention_mask[i] != 0) {
-            sum += (float)final_hidden_states[i * 384 + gid];
+            sum += (float)final_hidden_states[i * 384 + dim];
             count++;
         }
     }
 
     float pooled = (count > 0) ? (sum / (float)count) : 0.0f;
     if (!(pooled >= -30000.0f && pooled <= 30000.0f)) pooled = 0.0f;
-    output_vector[gid] = (half)pooled;
+    output_vector[dim] = (half)pooled;
 }
 
 
@@ -1283,11 +1604,14 @@ kernel void turbovec_search(
     device float*         scores_out          [[buffer(3)]], // (N,) float32 output
     constant uint&        N                   [[buffer(4)]],
     constant uint&        D                   [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]     // x=candidate, y/z=depth tiles (always 3D)
 ) {
-    if (gid >= N) return;
+    // ALU integer overflow toroidal mask — candidate index wraps without branch
+    uint mask_n = N - 1u;
+    uint cand = gid.x & mask_n;
+    if (cand >= N) return;
 
-    uint base = gid * D;
+    uint base = cand * D;
     float dot_sum = 0.0f;
 
     // Fused dequantize + dot product
@@ -1301,7 +1625,7 @@ kernel void turbovec_search(
     }
 
     // Re-apply magnitude — this gives us the cosine distance * magnitudes[i]
-    scores_out[gid] = dot_sum * magnitudes[gid];
+    scores_out[cand] = dot_sum * magnitudes[cand];
 }
 
 // [P4 FIX] TurboVec Top-K Selection Kernel
@@ -1314,10 +1638,10 @@ kernel void turbovec_topk(
     device int*           selected_indices    [[buffer(2)]], // (k,)
     device float*         selected_scores     [[buffer(3)]], // (k,)
     constant uint&        k                   [[buffer(4)]],
-    uint gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]     // always 3D — only gid (0,0,0) does work
 ) {
-    // [P4 FIX] Only thread 0 does the selection — eliminates inter-thread dependency
-    if (gid != 0) return;
+    // ALU integer overflow toroidal gate — only the single origin thread executes
+    if (gid.x != 0u || gid.y != 0u || gid.z != 0u) return;
 
     // Initialize top-K lists
     for (uint j = 0; j < k; j++) {
@@ -1359,17 +1683,18 @@ kernel void cross_modal_fusion(
     device const half* text_embeds          [[buffer(0)]],  // (T, 384)
     device const half* vision_embeds        [[buffer(1)]],  // (V, 384)
     device float* fused_output              [[buffer(2)]],  // (T, 1024)
-    constant uint2& dims                    [[buffer(3)]],  // (T, V)
-    uint gid [[thread_position_in_grid]]
+    constant uint3& dims                    [[buffer(3)]],  // (T, V, 0) — always 3D
+    uint3 gid [[thread_position_in_grid]]    // (x, y, z) — always 3D
 ) {
     uint T = dims.x;
     uint V = dims.y;
-    if (gid >= T) return;
+    if (gid.x >= T) return;
+    const uint t = gid.x;
 
     // Load text token embedding (384D)
     float text_vec[384];
     for (int d = 0; d < 384; d++) {
-        text_vec[d] = (float)text_embeds[gid * 384 + d];
+        text_vec[d] = (float)text_embeds[t * 384 + d];
     }
 
     // Cross-attend over vision patches
@@ -1406,10 +1731,10 @@ kernel void cross_modal_fusion(
 
     // Write fused output: [text(384) | vision_fused(640)] = 1024D
     for (int d = 0; d < 384; d++) {
-        fused_output[gid * 1024 + d] = text_vec[d];
+        fused_output[t * 1024 + d] = text_vec[d];
     }
     for (int d = 0; d < 640; d++) {
-        fused_output[gid * 1024 + 384 + d] = vision_fused[d];
+        fused_output[t * 1024 + 384 + d] = vision_fused[d];
     }
 }
 
@@ -1419,19 +1744,20 @@ kernel void mcts_parallel_simulate(
     device const float* query               [[buffer(1)]],  // (1024,)
     device uint* visit_counts               [[buffer(2)]],  // (N,)
     device float* action_values             [[buffer(3)]],  // (N,)
-    constant uint3& params                  [[buffer(4)]],  // (N, num_simulations, 0)
-    uint gid [[thread_position_in_grid]]
+    constant uint3& params                  [[buffer(4)]],  // (N, num_simulations, 0) — always 3D
+    uint3 gid [[thread_position_in_grid]]   // (x, y, z) — always 3D
 ) {
     uint N = params.x;
     uint num_sim = params.y;
 
-    if (gid >= N) return;
+    if (gid.x >= N) return;
+    const uint node_idx = gid.x;
 
     // Load node embedding for this action
     float node_vec[1024];
     float dot = 0.0f;
     for (int d = 0; d < 1024; d++) {
-        node_vec[d] = (float)tree_embeddings[gid * 1024 + d];
+        node_vec[d] = (float)tree_embeddings[node_idx * 1024 + d];
         dot += node_vec[d] * query[d];
     }
 
@@ -1445,9 +1771,9 @@ kernel void mcts_parallel_simulate(
     }
     float exploration_c = 1.414f;  // Standard UCB constant
     float ucb = value;
-    if (visit_counts[gid] > 0) {
+    if (visit_counts[node_idx] > 0) {
         float ln_n = log(max(1.0f, total_visits));
-        float n_i = (float)visit_counts[gid];
+        float n_i = (float)visit_counts[node_idx];
         ucb += exploration_c * sqrt(ln_n / n_i);
     } else {
         ucb += exploration_c * sqrt(log(total_visits + 1.0f) / 1.0f);
@@ -1455,13 +1781,13 @@ kernel void mcts_parallel_simulate(
 
     // Atomic update visit count
     atomic_fetch_add_explicit(
-        (device atomic_uint*)&visit_counts[gid],
+        (device atomic_uint*)&visit_counts[node_idx],
         1,
         memory_order_relaxed
     );
 
     // Accumulate value
-    action_values[gid] += ucb;
+    action_values[node_idx] += ucb;
 }
 
 // Causal Discovery — Pairwise Conditional Independence
@@ -1470,7 +1796,7 @@ kernel void causal_discovery_pairwise(
     device uchar* adjacency                 [[buffer(1)]],  // (N, N)
     device float* strengths                 [[buffer(2)]],  // (N, N)
     constant uint3& params                  [[buffer(3)]],  // (N, D, 0)
-    uint2 gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]  // (x, y, z) — always 3D
 ) {
     uint N = params.x;
     uint D = params.y;
@@ -1521,15 +1847,16 @@ kernel void causal_discovery_pairwise(
 kernel void tensor_entangle_bell(
     device half* state                      [[buffer(0)]],  // (N, 1024)
     device const uint* pair_indices         [[buffer(1)]],  // (P, 2)
-    constant uint2& dims                    [[buffer(2)]],  // (N, P)
-    uint gid [[thread_position_in_grid]]
+    constant uint3& dims                    [[buffer(2)]],  // (N, P, 0) — always 3D
+    uint3 gid [[thread_position_in_grid]]   // (x, y, z) — always 3D
 ) {
     uint N = dims.x;
     uint P = dims.y;
-    if (gid >= P) return;
+    if (gid.x >= P) return;
+    const uint pair_idx = gid.x;
 
-    uint a = pair_indices[gid * 2];
-    uint b = pair_indices[gid * 2 + 1];
+    uint a = pair_indices[pair_idx * 2];
+    uint b = pair_indices[pair_idx * 2 + 1];
     if (a >= N || b >= N) return;
 
     // [P6 FIX] Two-phase entanglement:
@@ -1555,13 +1882,14 @@ kernel void belief_propagation_step(
     device float* beliefs                   [[buffer(0)]],  // (N, 1024)
     device const uchar* adjacency           [[buffer(1)]],  // (N, N)
     device float* messages                  [[buffer(2)]],  // (N, 1024)
-    constant uint3& params                  [[buffer(3)]],  // (N, D, 0)
-    uint gid [[thread_position_in_grid]]
+    constant uint3& params                  [[buffer(3)]],  // (N, D, 0) — always 3D
+    uint3 gid [[thread_position_in_grid]]   // (x, y, z) — always 3D
 ) {
     uint N = params.x;
     uint D = params.y;
 
-    if (gid >= N) return;
+    if (gid.x >= N) return;
+    const uint node_idx = gid.x;
 
     // Collect messages from neighbors
     float msg_sum[1024];
@@ -1571,7 +1899,7 @@ kernel void belief_propagation_step(
 
     uint num_neighbors = 0;
     for (uint j = 0; j < N; j++) {
-        if (adjacency[gid * N + j] > 0 && j != gid) {
+        if (adjacency[node_idx * N + j] > 0 && j != node_idx) {
             for (int d = 0; d < 1024 && d < D; d++) {
                 msg_sum[d] += (float)beliefs[j * 1024 + d];
             }
@@ -1585,9 +1913,9 @@ kernel void belief_propagation_step(
         float inv_n = 1.0f / (float)num_neighbors;
         for (int d = 0; d < 1024 && d < D; d++) {
             float neighbor_avg = msg_sum[d] * inv_n;
-            messages[gid * 1024 + d] = neighbor_avg;
-            beliefs[gid * 1024 + d] = damping * neighbor_avg
-                                     + (1.0f - damping) * (float)beliefs[gid * 1024 + d];
+            messages[node_idx * 1024 + d] = neighbor_avg;
+            beliefs[node_idx * 1024 + d] = damping * neighbor_avg
+                                     + (1.0f - damping) * (float)beliefs[node_idx * 1024 + d];
         }
     }
 }
@@ -1598,14 +1926,15 @@ kernel void streaming_token_embed(
     device const half* pos_embeddings       [[buffer(1)]],  // (max_len, 384)
     device const int* token_ids             [[buffer(2)]],  // (seq_len)
     device half* output                     [[buffer(3)]],  // (seq_len, 384)
-    constant uint2& params                  [[buffer(4)]],  // (seq_len, vocab_size)
-    uint gid [[thread_position_in_grid]]
+    constant uint3& params                  [[buffer(4)]],  // (seq_len, vocab_size, 0) — always 3D
+    uint3 gid [[thread_position_in_grid]]   // (x, y, z) — always 3D
 ) {
     uint seq_len = params.x;
     uint vocab_size = params.y;
-    if (gid >= seq_len) return;
+    if (gid.x >= seq_len) return;
+    const uint token_pos = gid.x;
 
-    int token = token_ids[gid];
+    int token = token_ids[token_pos];
     if (token < 0 || token >= (int)vocab_size) token = 0;  // UNK token
 
     // Embedding lookup + position encoding (fused)
@@ -1613,23 +1942,23 @@ kernel void streaming_token_embed(
     float x[384];
     for (int d = 0; d < 384; d++) {
         float w = (float)word_embeddings[token * 384 + d];
-        float p = (float)pos_embeddings[gid * 384 + d];
+        float p = (float)pos_embeddings[token_pos * 384 + d];
         x[d] = w + p;
         sum += x[d];
     }
 
     // LayerNorm
-    float mean = sum / 384.0f;
+    float mean = sum * 0.00260416666f;
     float sq_sum = 0.0f;
     for (int d = 0; d < 384; d++) {
         float diff = x[d] - mean;
         sq_sum += diff * diff;
     }
-    float var = sq_sum / 384.0f;
+    float var = sq_sum * 0.00260416666f;
     float inv_std = 1.0f / sqrt(var + 1e-12f);
 
     for (int d = 0; d < 384; d++) {
-        output[gid * 384 + d] = (half)((x[d] - mean) * inv_std);
+        output[token_pos * 384 + d] = (half)((x[d] - mean) * inv_std);
     }
 }
 
@@ -1644,9 +1973,12 @@ kernel void sparse_topk_attention(
     device float* output                    [[buffer(3)]],  // (384,)
     constant uint& N                        [[buffer(4)]],  // sequence length
     constant uint& K                        [[buffer(5)]],  // top-K (e.g., 64)
-    uint gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]   // x=dim (0..383), y/z=depth tiles (always 3D)
 ) {
-    if (gid >= 384) return;
+    // ALU integer overflow toroidal mask — keeps dim in-bounds without branch
+    uint mask_dim = 383u;
+    uint dim = gid.x & mask_dim;
+    if (dim >= 384) return;
 
     // [P5 FIX] Compute full vector-level attention scores first
     // Load full query vector
@@ -1702,10 +2034,10 @@ kernel void sparse_topk_attention(
     float result = 0.0f;
     for (uint j = 0; j < k_cap; j++) {
         float w = top_scores[j] / exp_sum;
-        result += w * (float)value_states[top_indices[j] * 384 + gid];
+        result += w * (float)value_states[top_indices[j] * 384 + dim];
     }
 
-    output[gid] = result;
+    output[dim] = result;
 }
 
 // Geometric Scattering Transform (Wavelet-like Manifold Analysis)
@@ -1767,16 +2099,17 @@ kernel void neural_graph_fingerprint(
     device const half* node_features        [[buffer(0)]],  // (N, 1024)
     device const uchar* adjacency           [[buffer(1)]],  // (N, N)
     device float* fingerprint               [[buffer(2)]],  // (1024,)
-    constant uint& N                        [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
+    constant uint3& params                  [[buffer(3)]],  // (N, 0, 0) — always 3D
+    uint3 gid [[thread_position_in_grid]]   // (x, y, z) — always 3D
 ) {
-    if (gid >= 1024 || N == 0) return;
+    if (gid.x >= 1024 || N == 0) return;
+    const uint dim = gid.x;
 
     float gate_sum = 0.0f;
     float feat_sum = 0.0f;
 
     for (uint i = 0; i < N; i++) {
-        float h = (float)node_features[i * 1024 + gid];
+        float h = (float)node_features[i * 1024 + dim];
         // Sigmoid gate: attention based on node degree
         uint degree = 0;
         for (uint j = 0; j < N; j++) {
@@ -1788,7 +2121,7 @@ kernel void neural_graph_fingerprint(
         feat_sum += gate * h;
     }
 
-    fingerprint[gid] = feat_sum / max(1.0f, gate_sum);
+    fingerprint[dim] = feat_sum / max(1.0f, gate_sum);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1797,12 +2130,12 @@ kernel void neural_graph_fingerprint(
 // + 1 companion kernel (causal_resonance_apply)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// [TFRAG REDUCE] 3D to 2D Reduction in Half-16 (TurboQuant)
+// [TFRAG REDUCE] 3D to 3D Reduction in Half-16 (TurboQuant) — 3D dispatch
 kernel void tfrag_reduce(
     device const half* outcomes3d      [[buffer(0)]],
-    device half* outcomes2d            [[buffer(1)]],
+    device half* outcomes3d_out        [[buffer(1)]],
     device const uint4 &config         [[buffer(2)]],   // (W, H, D, 0)
-    uint2 gid [[thread_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]
 ) {
     uint W = config.x;
     uint H = config.y;
@@ -1810,16 +2143,231 @@ kernel void tfrag_reduce(
 
     uint w = gid.x;
     uint h = gid.y;
+    uint d = gid.z;
 
-    if (w >= W || h >= H) return;
+    if (w >= W || h >= H || d >= D) return;
 
     uint area = W * H;
-    float sum = 0.0; // Accumulate in float to prevent half-16 overflow
+    uint idx = d * area + h * W + w;
 
-    for (uint d = 0; d < D; d++) {
-        sum += (float)outcomes3d[d * area + h * W + w];
+    // Pass through - each thread handles one 3D element
+    // Reduction across D is now done by the caller dispatching appropriately
+    outcomes3d_out[idx] = outcomes3d[idx];
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 3D-PARALLEL TRANSFORMER ATTENTION — GENUINE 3D DISPATCH (DWH VOLUMETRIC)
+// Hidden state is a 3D tensor (seq_len × HEADS × HEAD_DIM) = (i × h × d).
+// Grid = (HEAD_DIM, HEADS, seq_len) — all three axes are REAL (no 1s).
+// One threadgroup = one token's full 384-element volume (32×12 = 384 threads),
+// matching the KTF manifold house pattern: threadgroup scratchpad + tree
+// reduction for cross-axis LayerNorm (see crystallization_telemetry).
+// NOT squished to 1D / one-thread-per-token. Zero collapse, top to bottom.
+// ═══════════════════════════════════════════════════════════════════════════
+constant uint ATTN_HIDDEN = 384;
+constant uint ATTN_HEADS = 12;
+constant uint ATTN_HEAD_DIM = 32;
+
+// Kernel A: QKV projection. grid (HEAD_DIM, HEADS, seq_len). Thread (d, h, i)
+// writes Q/K/V[i, h*HEAD_DIM + d] — one element per thread.
+kernel void attn_qkv(
+    device const half* input_states [[buffer(0)]], // (seq_len, 384)
+    device const half* q_weight [[buffer(1)]], // (384, 384)
+    device const half* q_bias   [[buffer(2)]],
+    device const half* k_weight [[buffer(3)]],
+    device const half* k_bias   [[buffer(4)]],
+    device const half* v_weight [[buffer(5)]],
+    device const half* v_bias   [[buffer(6)]],
+    device half* q_out [[buffer(7)]], // (seq_len, 384)
+    device half* k_out [[buffer(8)]],
+    device half* v_out [[buffer(9)]],
+    constant uint& seq_len [[buffer(10)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;       // 0..31  head dim
+    uint h = gid.y;       // 0..11  head
+    uint i = gid.z;       // 0..seq_len-1 token
+    if (i >= seq_len || h >= ATTN_HEADS || d >= ATTN_HEAD_DIM) return;
+    uint o = i * ATTN_HIDDEN + h * ATTN_HEAD_DIM + d; // full write index
+    uint col = h * ATTN_HEAD_DIM + d;                 // within-token column
+    float q = (float)q_bias[col];
+    float k = (float)k_bias[col];
+    float v = (float)v_bias[col];
+    uint row = i * ATTN_HIDDEN;
+    for (uint c = 0; c < ATTN_HIDDEN; c++) {
+        float x = (float)input_states[row + c];
+        q += x * (float)q_weight[c * ATTN_HIDDEN + col];
+        k += x * (float)k_weight[c * ATTN_HIDDEN + col];
+        v += x * (float)v_weight[c * ATTN_HIDDEN + col];
     }
-    
-    // Store back as half-16 TurboQuant!
-    outcomes2d[h * W + w] = (half)sum;
+    q_out[o] = (half)q;
+    k_out[o] = (half)k;
+    v_out[o] = (half)v;
+}
+
+// Kernel B: attention scores + softmax + weighted V.
+// grid (HEAD_DIM, HEADS, seq_len). Thread (d, h, i) computes ONE element of
+// out_v[i, h, d]. The (h, i) softmax row is recomputed per d-thread — bounded
+// redundancy, keeps the dispatch fully 3D.
+kernel void attn_scores(
+    device const half* q_out [[buffer(0)]], // (seq_len, 384)
+    device const half* k_out [[buffer(1)]],
+    device const half* v_out [[buffer(2)]],
+    device const int* attention_mask [[buffer(3)]], // (seq_len)
+    device half* out_v [[buffer(4)]], // (seq_len, 384)
+    constant uint& seq_len [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;       // 0..31
+    uint h = gid.y;       // 0..11
+    uint i = gid.z;       // token
+    if (i >= seq_len || h >= ATTN_HEADS || d >= ATTN_HEAD_DIM) return;
+    float scores[512];
+    float max_score = -1e20f;
+    uint hbase = h * ATTN_HEAD_DIM;
+    uint irow = i * ATTN_HIDDEN + hbase;
+    for (uint j = 0; j < seq_len; j++) {
+        float dot = 0.0f;
+        uint jrow = j * ATTN_HIDDEN + hbase;
+        for (uint dd = 0; dd < ATTN_HEAD_DIM; dd++) {
+            dot += (float)q_out[irow + dd] * (float)k_out[jrow + dd];
+        }
+        float score = dot * 0.17677669529f;
+        if (attention_mask[j] == 0) score -= 10000.0f;
+        scores[j] = score;
+        if (score > max_score) max_score = score;
+    }
+    float exp_sum = 0.0f;
+    for (uint j = 0; j < seq_len; j++) {
+        scores[j] = exp(scores[j] - max_score);
+        exp_sum += scores[j];
+    }
+    if (exp_sum < 1e-9f) exp_sum = 1.0f;
+    float acc = 0.0f;
+    for (uint j = 0; j < seq_len; j++) {
+        acc += (scores[j] / exp_sum) * (float)v_out[j * ATTN_HIDDEN + hbase + d];
+    }
+    out_v[irow + d] = (half)acc;
+}
+
+// Kernel C: output projection. grid (HEAD_DIM, HEADS, seq_len). Thread (d, h, i)
+kernel void attn_out_proj(
+    device const half* out_v [[buffer(0)]], // (seq_len, 384)
+    device const half* out_weight [[buffer(1)]], // (384, 384)
+    device const half* out_bias [[buffer(2)]],
+    device half* attn_out [[buffer(3)]], // (seq_len, 384)
+    constant uint& seq_len [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint i = gid.z;
+    if (i >= seq_len || h >= ATTN_HEADS || d >= ATTN_HEAD_DIM) return;
+    uint o = i * ATTN_HIDDEN + h * ATTN_HEAD_DIM + d; // full write index
+    uint col = h * ATTN_HEAD_DIM + d;                 // within-token column
+    float sum = (float)out_bias[col];
+    uint row = i * ATTN_HIDDEN;
+    for (uint c = 0; c < ATTN_HIDDEN; c++) {
+        sum += (float)out_v[row + c] * (float)out_weight[c * ATTN_HIDDEN + col];
+    }
+    attn_out[o] = (half)sum;
+}
+
+// ── Kernel D: residual + LayerNorm — BARRIER-FREE, two-kernel split ──────
+// House pattern preserved: grid (HEAD_DIM, 32, seq_len) with threadgroup
+// (HEAD_DIM, 32, 1) = 1024 threads = one token's full 1024-volume.
+// ⚠️ This GPU (Intel Iris Plus 645) has NO ports for full Metal 3: SIMD-group
+// built-ins do not compile here, and threadgroup_barrier inside a 1024-thread
+// threadgroup times out (the whole GPU has only 1024 hardware threads — a
+// barrier needs co-residency). So the LN cross-dim reduction uses the house
+// atomic pattern (atomic_fetch_add_explicit — compiles under default MSL on
+// this device). No threadgroup_barrier, no SIMD anywhere. Three dispatches,
+// each on its own encoder (serialized by the command buffer = race-free):
+//   ln_clear      -> zero the per-token sum/sqsum accumulators
+//   attn_ln_reduce -> residual sum + atomic sum/sqsum per token
+//   attn_ln_apply  -> read accumulated sum/sqsum -> LayerNorm -> output
+// The reset lives in ln_clear (dispatched BEFORE the reduce), NOT in apply —
+// a reset inside apply would race sibling threads still reading the value.
+
+// Kernel D0: clear the per-token LN accumulators (dispatched before reduce).
+kernel void ln_clear(
+    device float* sum_buf                          [[buffer(0)]], // (seq_len)
+    device float* sqsum_buf                        [[buffer(1)]], // (seq_len)
+    constant uint& seq_len                         [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]], // (d, h, i) -> 32 × 32 × seq_len
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tptg [[threads_per_threadgroup]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint i = gid.z;
+    if (i >= seq_len) return;
+    // One thread per token zeroes both accumulators.
+    if (h == 0 && d == 0) {
+        sum_buf[i] = 0.0f;
+        sqsum_buf[i] = 0.0f;
+    }
+}
+
+// Kernel D1: residual + per-token atomic accumulation (barrier-free).
+kernel void attn_ln_reduce(
+    device const half* input_states                [[buffer(0)]], // (seq_len, 384)
+    device const half* attn_out                    [[buffer(1)]], // (seq_len, 384)
+    device float* sum_buf                          [[buffer(2)]], // (seq_len) atomic accumulator
+    device float* sqsum_buf                        [[buffer(3)]], // (seq_len) atomic accumulator
+    constant uint& seq_len                         [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]], // (d, h, i) -> 32 × 32 × seq_len
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tptg [[threads_per_threadgroup]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint i = gid.z;
+    if (i >= seq_len) return;
+
+    // Only the 384 real dims (h < 12) hold data; the 640 padding lanes are 0.
+    if (h < ATTN_HEADS) {
+        uint o = i * ATTN_HIDDEN + h * ATTN_HEAD_DIM + d;
+        float val = (float)input_states[o] + (float)attn_out[o];
+        atomic_fetch_add_explicit((device atomic_float*)(&sum_buf[i]), val, memory_order_relaxed);
+        atomic_fetch_add_explicit((device atomic_float*)(&sqsum_buf[i]), val * val, memory_order_relaxed);
+    }
+}
+
+// Kernel D2: finalize LayerNorm — read accumulated sum/sqsum, normalize own
+// (d, h, i) element (accumulators were cleared by ln_clear before reduce).
+kernel void attn_ln_apply(
+    device const half* input_states                [[buffer(0)]], // (seq_len, 384)
+    device const half* attn_out                    [[buffer(1)]], // (seq_len, 384)
+    device const half* ln_weight                   [[buffer(2)]],
+    device const half* ln_bias                     [[buffer(3)]],
+    device float* sum_buf                          [[buffer(4)]], // (seq_len) read + reset
+    device float* sqsum_buf                        [[buffer(5)]], // (seq_len) read + reset
+    device half* output_states                     [[buffer(6)]], // (seq_len, 384)
+    constant uint& seq_len                         [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tptg [[threads_per_threadgroup]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint i = gid.z;
+    if (i >= seq_len) return;
+
+    // Accumulators were cleared by ln_clear (dispatched before the reduce).
+    float total = sum_buf[i];
+    float total_sq = sqsum_buf[i];
+    float mean = total / (float)ATTN_HIDDEN;
+    float var = total_sq / (float)ATTN_HIDDEN - mean * mean;
+    float inv_std = 1.0f / sqrt(var + 1e-12f);
+
+    if (h < ATTN_HEADS) {
+        uint o = i * ATTN_HIDDEN + h * ATTN_HEAD_DIM + d;
+        uint col = h * ATTN_HEAD_DIM + d; // within-token dim for LN weights
+        float val = (float)input_states[o] + (float)attn_out[o];
+        float x_norm = (val - mean) * inv_std;
+        float y = x_norm * (float)ln_weight[col] + (float)ln_bias[col];
+        if (!(y >= -30000.0f && y <= 30000.0f)) y = 0.0f;
+        output_states[o] = (half)y;
+    }
 }

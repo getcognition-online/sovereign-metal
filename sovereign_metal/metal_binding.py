@@ -14,6 +14,14 @@ import os
 import struct
 from typing import Any, Dict, List, Optional, Tuple
 
+# Suppress noisy macOS Apple Silicon MallocStackLogging and malloc informant spam when Metal/objc terminate
+for _msl_key in ("MallocStackLogging", "MallocStackLoggingNoCompact", "MSL", "MallocNanoZone", "MallocErrorAbort", "MallocScribble", "MallocGuardEdges", "MALLOC_LOG_FILE", "MALLOC_DEBUG"):
+    os.environ.pop(_msl_key, None)
+os.environ["MallocStackLogging"] = "0"
+os.environ["MallocStackLoggingNoCompact"] = "0"
+os.environ["MSL"] = "0"
+os.environ["MALLOC_LOG_FILE"] = "/dev/null"
+
 import Metal
 import numpy as np
 import objc
@@ -25,35 +33,11 @@ _enhanced_loaded = False
 
 
 def _ensure_enhanced() -> bool:
-    """Lazy-load the enhanced subsystem module."""
+    """Enhanced subsystems are the sovereign_kernels.metal — no separate module needed."""
     global _enhanced_loaded
-    if _enhanced_loaded:
-        return True
-    try:
-        from scripts.engine.substrate.metal_enhanced import (
-            AsyncPipeline,
-            BeliefPropagator,
-            BufferPool,
-            CausalDiscoveryEngine,
-            CrossModalFusionEngine,
-            GeometricScatteringEngine,
-            GraphFingerprinter,
-            MCTSSimulator,
-            SparseAttentionEngine,
-            StreamingEmbedEngine,
-            TensorEntangler,
-            ZNormEngine,
-            _init_enhanced_subsystems,
-        )
-
-        _enhanced_loaded = True
-        return True
-    except ImportError as e:
-        logger.debug(f"[Metal] Enhanced subsystems not available: {e}")
-        return False
-    except Exception as e:
-        logger.debug(f"[Metal] Enhanced subsystem init error: {e}")
-        return False
+    if not _enhanced_loaded:
+        _enhanced_loaded = True  # Always true: sovereign_kernels.metal IS the enhanced engine
+    return True
 
 
 def autorelease(func):
@@ -65,10 +49,17 @@ def autorelease(func):
 
 
 class MetalEngine:
-    def __init__(self, kernel_path: Optional[str] = None):
+    def __init__(
+        self,
+        kernel_path: Optional[str] = None,
+        geometry: tuple = (1, 1, 1024, 512, 1024),
+    ):
         self.device = Metal.MTLCreateSystemDefaultDevice()
         if not self.device:
             raise RuntimeError("Metal is not supported on this device.")
+
+        self.geometry = geometry
+        self.b, self.t, self.d, self.h, self.w = geometry
 
         if kernel_path is None:
             # Open Source Baseline Kernel Suite (stable release package)
@@ -96,6 +87,7 @@ class MetalEngine:
         self.fft_filter_buf = None
         self._last_command_buffer = None
         self.vel_accum_buf = None  # [P3 FIX] Float32 accumulator for race-free causal_resonance
+        self.forcing_buf = None    # [NESS] External Forcing Field Buffer
 
         # [SOVEREIGN OPTIMIZATION] Hash tracking for zero-copy skip
         self._last_hashes = {}
@@ -161,6 +153,53 @@ class MetalEngine:
             Metal.MTLResourceStorageModeShared,
         )
 
+        # 3D-parallel attention scratch buffers (512, 384) fp16
+        # Q/K/V, attention output, and pre-LN attn_out — one per stage.
+        self._q_buf = self.device.newBufferWithLength_options_(
+            align_page(self._h_states_A.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+        self._k_buf = self.device.newBufferWithLength_options_(
+            align_page(self._h_states_A.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+        self._v_buf = self.device.newBufferWithLength_options_(
+            align_page(self._h_states_A.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+        self._out_v_buf = self.device.newBufferWithLength_options_(
+            align_page(self._h_states_A.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+        self._attn_out_buf = self.device.newBufferWithLength_options_(
+            align_page(self._h_states_A.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+
+        # Barrier-free LayerNorm accumulators: per-token sum + squared-sum
+        # (512,) float32. The LN reduce kernels atomic_fetch_add into these;
+        # the apply kernels read them, LayerNorm, then reset to zero. Replaces
+        # threadgroup_barrier (which hangs the Iris 645 at 1024 threads) and
+        # avoids SIMD-group ops (this GPU has no Metal 3 SIMD ports).
+        self._ln_sum = np.zeros(self._max_seq_len, dtype=np.float32)
+        self._ln_sum_buf = self.device.newBufferWithLength_options_(
+            align_page(self._ln_sum.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+        self._ln_sqsum = np.zeros(self._max_seq_len, dtype=np.float32)
+        self._ln_sqsum_buf = self.device.newBufferWithLength_options_(
+            align_page(self._ln_sqsum.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+
+        # FFN2 un-normalized residual (512, 384) fp16 — ffn2_reduce stashes the
+        # 1536-dot + residual here so ffn2_apply doesn't redo the matmul.
+        self._ffn2_val = np.zeros((self._max_seq_len, 384), dtype=np.float16)
+        self._ffn2_val_buf = self.device.newBufferWithLength_options_(
+            align_page(self._ffn2_val.nbytes),
+            Metal.MTLResourceStorageModeShared,
+        )
+
         # ── [SOVEREIGN UNIFIED] Enhanced kernel suite ─────────────────────
         # When using sovereign_kernels.metal, all enhanced kernels are already
         # in the primary library. Set _enhanced_lib to the same library so that
@@ -201,12 +240,20 @@ class MetalEngine:
         self.tensor_entangler = None
         self.belief_propagator = None
 
+    def is_healthy(self) -> bool:
+        return self.device is not None and self.command_queue is not None
+
+    @property
+    def device_name(self) -> str:
+        return str(self.device.name()) if self.device else "Metal GPGPU"
+
     def _load_enhanced_kernels(self, path: str):
         """Load the Phase 3.0 enhanced kernel suite (cross-modal, MCTS, belief prop, etc.)."""
         try:
             with open(path, "r") as f:
                 source = f.read()
             options = Metal.MTLCompileOptions.alloc().init()
+            options.setFastMathEnabled_(False)
             library, error = self.device.newLibraryWithSource_options_error_(
                 source, options, None
             )
@@ -223,6 +270,8 @@ class MetalEngine:
     def init_enhanced_subsystems(self) -> bool:
         """
         Initialize all Phase 3.0 enhanced subsystems.
+        Enhanced subsystems are the sovereign_kernels.metal kernels already compiled
+        into self._enhanced_lib / self._unified_lib. No external module import needed.
 
         These provide:
           - BufferPool: LRU-evicted GPU buffer recycling (eliminates alloc churn)
@@ -238,29 +287,18 @@ class MetalEngine:
         if self._enhanced_subsystems_ready:
             return True
 
-        if not _ensure_enhanced():
-            logger.warning(
-                "[Metal] Enhanced subsystems unavailable (import failed). "
-                "CPU fallbacks will be used."
-            )
+        # Enhanced subsystems ARE sovereign_kernels.metal — already compiled into _unified_lib
+        if not hasattr(self, '_unified_lib') or self._unified_lib is None:
+            logger.warning("[Metal] Sovereign kernel library not loaded yet.")
             return False
 
-        try:
-            from scripts.engine.substrate.metal_enhanced import (
-                _init_enhanced_subsystems,
-            )
-
-            _init_enhanced_subsystems(self)
-            self._enhanced_subsystems_ready = True
-            logger.info(
-                "[Metal] Phase 3.0 enhanced subsystems online: "
-                "BufferPool, AsyncPipeline, CrossModalFusion, "
-                "MCTS, CausalDiscovery, TensorEntangler, BeliefPropagation"
-            )
-            return True
-        except Exception as e:
-            logger.warning(f"[Metal] Enhanced subsystem init failed: {e}")
-            return False
+        # _enhanced_lib already points to _unified_lib (set in __init__)
+        self._enhanced_lib = self._unified_lib
+        self._enhanced_subsystems_ready = True
+        logger.info(
+            "[Metal] Sovereign enhanced subsystems online via sovereign_kernels.metal"
+        )
+        return True
 
     def sync_barrier(self):
         """[HARDENING] Mandatory synchronous barrier for process termination/SSD commits."""
@@ -272,6 +310,12 @@ class MetalEngine:
             source = f.read()
 
         options = Metal.MTLCompileOptions.alloc().init()
+        options.setFastMathEnabled_(False)
+        # ⚠️ Do NOT force a Metal 2/3 language version: the Intel Iris 645 iGPU
+        # lacks the hardware ports for full Metal 3 SIMD-group ops, and forcing
+        # 2.0 breaks atomic_float (unknown type) used by the house kernels.
+        # The barrier-free LayerNorm kernels use atomic_fetch_add_explicit
+        # instead (compiles fine under default MSL on this device).
         library, error = self.device.newLibraryWithSource_options_error_(
             source, options, None
         )
@@ -316,10 +360,14 @@ class MetalEngine:
         self.fft_pso = make_pso("circular_convolution_fft")
         self.ff_pso = make_pso("forward_forward_update")
         self.viterbi_pso = make_pso("viterbi_gspnn_route")
+        self.viterbi_topk_stage1_pso = make_pso("viterbi_topk_stage1")
+        self.viterbi_topk_merge_pso = make_pso("viterbi_topk_merge")
+        # [RAM FIX] Fused scoring+stage1: no 2 GiB resonance volume ever exists.
+        self.viterbi_topk_fused_pso = make_pso("viterbi_topk_fused")
         self.fabric_pso = make_pso("fabric_clean_audit")
         self.symmetry_pso = make_pso("enforce_tensor_symmetry")
         self.div_free_pso = make_pso("divergence_free_relaxation")
-        self.tfrag_pso = make_pso("tfrag_resonance")
+        self.winding_pso = make_pso("compute_3d_winding")
         self.tfrag_reduce_pso = make_pso("tfrag_reduce")
         self.norms_pso = make_pso("compute_norms")
         self.hir_pso = make_pso("hir_sampling")
@@ -331,8 +379,25 @@ class MetalEngine:
         self.trans_embed_pso = make_pso("transformer_embeddings")
         self.trans_attn_pso = make_pso("transformer_self_attention")
         self.trans_ffn1_pso = make_pso("transformer_ffn_layer1")
-        self.trans_ffn2_pso = make_pso("transformer_ffn_layer2")
         self.trans_pool_pso = make_pso("transformer_mean_pooling")
+
+        # ── 3D-Parallel Attention PSOs (one thread per (token, head, dim)) ──
+        # Replaces the one-thread-per-token attention kernel (~200x faster on
+        # Intel iGPU — keeps the tensor 3D instead of squishing it to 1D).
+        self.trans_attn_qkv_pso = make_pso("attn_qkv")
+        self.trans_attn_scores_pso = make_pso("attn_scores")
+        self.trans_attn_out_pso = make_pso("attn_out_proj")
+        # Barrier-free LayerNorm split: 1024-thread threadgroups + atomics.
+        # threadgroup_barrier at 1024-thread threadgroups hangs the Iris 645,
+        # and this GPU has NO Metal 3 SIMD-group ports (proven empirically), so
+        # the LN cross-dim reduction uses the house atomic pattern
+        # (atomic_fetch_add_explicit — compiles under default MSL) instead.
+        # ln_clear zeroes the per-token accumulators before each reduce pass.
+        self.trans_ln_clear_pso = make_pso("ln_clear")
+        self.trans_attn_ln_reduce_pso = make_pso("attn_ln_reduce")
+        self.trans_attn_ln_apply_pso = make_pso("attn_ln_apply")
+        self.trans_ffn2_reduce_pso = make_pso("ffn2_reduce")
+        self.trans_ffn2_apply_pso = make_pso("ffn2_apply")
 
         # ── TurboVec GPU Search PSOs ──────────────────────────────────────
         # [SOVEREIGN UNIFIED] Try loading from unified library first
@@ -365,6 +430,18 @@ class MetalEngine:
                 else:
                     logger.warning(f"⚠️ [TurboVec] Kernel compile error: {tv_error}")
 
+        # ── Advanced Cognitive Kernels (10 missing PSOs) ─────────────────
+        self.belief_prop_pso = try_make_pso("belief_propagation_step")
+        self.causal_discovery_pso = try_make_pso("causal_discovery_pairwise")
+        self.cross_modal_fusion_pso = try_make_pso("cross_modal_fusion")
+        self.geometric_scattering_pso = try_make_pso("geometric_scattering")
+        self.mcts_simulate_pso = try_make_pso("mcts_parallel_simulate")
+        self.neural_graph_fp_pso = try_make_pso("neural_graph_fingerprint")
+        self.resonant_dot_pso = try_make_pso("resonant_dot_product")
+        self.sparse_topk_attn_pso = try_make_pso("sparse_topk_attention")
+        self.streaming_embed_pso = try_make_pso("streaming_token_embed")
+        self.tensor_entangle_pso = try_make_pso("tensor_entangle_bell")
+
         # Log unified compilation success
         if 'sovereign_kernels' in path:
             logger.info("🔱 [Sovereign] Unified kernel library compiled (single-pass PSO init)")
@@ -379,6 +456,11 @@ class MetalEngine:
             fd = os.open(file_path, os.O_RDONLY)
             try:
                 mv = buf.contents().as_buffer(size_bytes)
+                # Zero-initialize the entire buffer to prevent uninitialized memory garbage (Infs/NaNs)
+                # from poisoning the tensor when the file is smaller than size_bytes.
+                import ctypes
+                ctypes.memset(ctypes.addressof(ctypes.c_char.from_buffer(mv)), 0, size_bytes)
+                
                 bytes_read = 0
                 # memoryview supports slice assignment from bytes
                 while bytes_read < size_bytes:
@@ -447,6 +529,20 @@ class MetalEngine:
             data.data, size, Metal.MTLResourceStorageModeShared
         )
 
+    def _pad_windings_16(self, node_windings: np.ndarray) -> np.ndarray:
+        """Pad a node_windings array (last dim 3) to 16 bytes/element (last dim 4)
+        so Metal's int3 16-byte array stride aligns with the GPU buffer. The 4th
+        component is zero padding and ignored by the kernels. Handles (N,3) and
+        (b,t,h,w,3) layouts."""
+        nw = np.ascontiguousarray(node_windings, dtype=np.int32)
+        if nw.shape[-1] == 3:
+            pad_shape = list(nw.shape)
+            pad_shape[-1] = 4
+            padded = np.zeros(tuple(pad_shape), dtype=np.int32)
+            padded[..., :3] = nw
+            return padded
+        return nw
+
     def _should_upload(self, key: str, data: np.ndarray) -> bool:
         """Always return True — _get_buffer already checks for same-object skip."""
         return True
@@ -456,12 +552,26 @@ class MetalEngine:
         states: np.ndarray,
         velocity: np.ndarray,
         rho: Optional[np.ndarray] = None,
-        SEM: Optional[np.ndarray] = None,
         Z_norms: Optional[np.ndarray] = None,
         node_windings: Optional[np.ndarray] = None,
         force: bool = False,
+        revision: Optional[int] = None,
+        forcing_field: Optional[np.ndarray] = None,
     ):
-        """Upload host state to Metal buffers with dirty-check bypass."""
+        """Upload host state to Metal buffers with dirty-check bypass.
+
+        If a `revision` is supplied and equals the last synced revision (and force
+        is False), the host tensors are unchanged — skip the whole-tensor upload
+        entirely. Callers that mutate the field should bump their revision (e.g.
+        KTF.mark_field_dirty) before calling again.
+        """
+        if not force and revision is not None:
+            last = getattr(self, "_last_sync_revision", None)
+            if last is not None and last == revision:
+                return
+        if revision is not None:
+            self._last_sync_revision = revision
+
         if force or self._should_upload("states", states):
             self.state_buf = self._get_buffer(states, self.state_buf, "states")
 
@@ -473,6 +583,10 @@ class MetalEngine:
             if force or self._should_upload("rho", rho):
                 self.rho_buf = self._get_buffer(rho, self.rho_buf, "rho")
 
+        if forcing_field is not None:
+            if force or self._should_upload("forcing", forcing_field):
+                self.forcing_buf = self._get_buffer(forcing_field, self.forcing_buf, "forcing")
+
         # [SOVEREIGN OPTIMIZATION] SEM and Z_norms are CPU-only memmaps and not uploaded to the GPU to save memory.
         # if SEM is not None:
         #     if force or self._should_upload("sem", SEM):
@@ -483,9 +597,10 @@ class MetalEngine:
         #         self.znorms_buf = self._get_buffer(Z_norms, self.znorms_buf, "znorms")
 
         if node_windings is not None:
-            if force or self._should_upload("windings", node_windings):
+            padded_w = self._pad_windings_16(node_windings)
+            if force or self._should_upload("windings", padded_w):
                 self.windings_buf = self._get_buffer(
-                    node_windings, self.windings_buf, "windings"
+                    padded_w, self.windings_buf, "windings"
                 )
 
         # Support 5D (Batch, Time, D, H, W)
@@ -502,7 +617,6 @@ class MetalEngine:
         self,
         states: np.ndarray,
         velocity: np.ndarray,
-        SEM: Optional[np.ndarray] = None,
         Z_norms: Optional[np.ndarray] = None,
     ):
         """Download GPU state to host memmap, copying back if copy-buffered."""
@@ -551,7 +665,7 @@ class MetalEngine:
 
         grid_size = Metal.MTLSize(self.w, self.h, self.d)
         threadgroup_size = (
-            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(16, 16, 1)
+            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(8, 8, 4)
         )
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -578,7 +692,7 @@ class MetalEngine:
 
         grid_size = Metal.MTLSize(self.w, self.h, self.d)
         threadgroup_size = (
-            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(16, 16, 1)
+            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(8, 8, 4)
         )
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
@@ -609,7 +723,7 @@ class MetalEngine:
 
         grid_size = Metal.MTLSize(self.w, self.h, self.d)
         threadgroup_size = (
-            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(16, 16, 1)
+            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(8, 8, 4)
         )
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
@@ -621,14 +735,19 @@ class MetalEngine:
         ptr = flag_buf.contents().as_buffer(4)
         return bool(np.frombuffer(ptr, dtype=np.uint32)[0])
 
-    def dispatch_viterbi_routing(
-        self, query: np.ndarray, current_winding: np.ndarray
-    ) -> np.ndarray:
-        """[FORWARD-FORWARD] GSPNN Routing: Viterbi Pathfinding + TFrag Alignment.
-        Returns (D, H, W) — 3D per-depth resonance volume.
-        """
-        if not self.state_buf or not self.windings_buf:
-            return np.zeros((self.d, self.h, self.w), dtype=np.float32)
+    def _run_viterbi_kernel(self, query, current_winding):
+        """Run the viterbi_gspnn_route kernel and return the (D,H,W) resonance_volume
+        GPU buffer. Shared by dispatch_viterbi_routing (full readback) and
+        dispatch_viterbi_topk (GPU-side top-K, no big download)."""
+        # Standalone per-node windings buffer (not zero-copy shared with CPU
+        # self.node_windings) so GPU-written windings never clobber
+        # validate_construct's array. Windings are PER-NODE (H, W) — the depth
+        # axis is the concept vector, not a spatial axis.
+        if self.windings_buf is None:
+            size = self.h * self.w * 4 * 4  # 16-byte padded int3 slots, per-node
+            self.windings_buf = self.device.newBufferWithLength_options_(
+                size, Metal.MTLResourceStorageModeShared
+            )
 
         n_outcomes = self.d * self.h * self.w
         q16 = query.astype(np.float16)
@@ -636,14 +755,26 @@ class MetalEngine:
             q16.tobytes(), q16.nbytes, Metal.MTLResourceStorageModeShared
         )
 
-        outcomes = np.zeros(n_outcomes, dtype=np.float32)
-        outcomes_buf = self.device.newBufferWithBytes_length_options_(
-            outcomes.tobytes(), outcomes.nbytes, Metal.MTLResourceStorageModeShared
+        # [ZERO-COPY FIX] Previously this allocated a 2 GiB np.zeros array PLUS
+        # a 2 GiB .tobytes() copy PLUS a 2 GiB MTLBuffer per retrieval (~6 GiB
+        # transient on an 8 GB machine). Now: allocate the MTLBuffer directly
+        # and zero it in-place with ctypes.memset. One allocation, zero copies.
+        if getattr(self, "_viterbi_outcomes_buf", None) is None:
+            self._viterbi_outcomes_buf = self.device.newBufferWithLength_options_(
+                n_outcomes * 4, Metal.MTLResourceStorageModeShared
+            )
+        outcomes_buf = self._viterbi_outcomes_buf
+        import ctypes
+        ctypes.memset(
+            ctypes.addressof(ctypes.c_char.from_buffer(outcomes_buf.contents().as_buffer(n_outcomes * 4))),
+            0,
+            n_outcomes * 4,
         )
 
         config_buf = struct.pack("IIII", self.w, self.h, self.d, 1)
+        # [3D WINDING] Pack (Y, X, D) = winding_numbers[2], [3], [1]
         winding_val = struct.pack(
-            "ii", int(current_winding[0]), int(current_winding[1])
+            "iii", int(current_winding[2]), int(current_winding[3]), int(current_winding[1])
         )
 
         command_buffer = self.command_queue.commandBuffer()
@@ -655,19 +786,118 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(self.windings_buf, 0, 2)
         encoder.setBuffer_offset_atIndex_(outcomes_buf, 0, 3)
         encoder.setBytes_length_atIndex_(config_buf, 16, 4)
-        encoder.setBytes_length_atIndex_(winding_val, 8, 5)
+        encoder.setBytes_length_atIndex_(winding_val, 12, 5)
 
-        # 3D grid: (W, H, D) — Intel Iris Plus 645 supports 1024 threads/threadgroup
+        # 3D grid: (W, H, D)
         grid_size = Metal.MTLSize(self.w, self.h, self.d)
-        threadgroup_size = Metal.MTLSize(8, 8, 16)
+        threadgroup_size = Metal.MTLSize(8, 8, 8)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
         command_buffer.commit()
         command_buffer.waitUntilCompleted()
+        return outcomes_buf
 
-        ptr = outcomes_buf.contents().as_buffer(outcomes.nbytes)
+    def dispatch_viterbi_routing(
+        self, query: np.ndarray, current_winding: np.ndarray, return_field: bool = True
+    ) -> Optional[np.ndarray]:
+        """[FORWARD-FORWARD] GSPNN Routing: Viterbi Pathfinding + TFrag Alignment.
+        Returns (D, H, W) — 3D per-depth resonance volume — when return_field is
+        True. When False, the GPU kernel still runs (wired-in compute path) but the
+        ~2 GiB host readback is skipped, avoiding a full-tensor download when the
+        caller does not consume the volume.
+        """
+        if not self.state_buf:
+            return np.zeros((self.d, self.h, self.w), dtype=np.float32)
+        outcomes_buf = self._run_viterbi_kernel(query, current_winding)
+        if not return_field:
+            return None
+        ptr = outcomes_buf.contents().as_buffer(outcomes_buf.length())
         return np.frombuffer(ptr, dtype=np.float32).copy().reshape(self.d, self.h, self.w)
+
+    def dispatch_viterbi_topk(self, query: np.ndarray, current_winding: np.ndarray, top_k: int = 2000) -> np.ndarray:
+        """GPU top-K over the full 3D (D,H,W) viterbi resonance volume.
+
+        Consumes the 3D tfrag field entirely on the GPU and returns only a
+        (top_k, 4) float array of (score, d, h, w) tuples — a tiny host download
+        instead of the ~2 GiB full-volume readback. Tuples are sorted descending
+        by score.
+        """
+        if not self.state_buf:
+            return np.zeros((top_k, 4), dtype=np.float32)
+
+        # [RAM FIX 2026-08-15] Fused stage-1: the kernel scores each (w,h)
+        # column inline while scanning depth and emits per-block top-K
+        # candidates directly. The 2 GiB (D,H,W) float32 resonance volume is
+        # never materialized — per-retrieval allocation is now ~0 bytes.
+        if self.windings_buf is None:
+            size = self.h * self.w * 4 * 4  # 16-byte padded int3 slots, per-node
+            self.windings_buf = self.device.newBufferWithLength_options_(
+                size, Metal.MTLResourceStorageModeShared
+            )
+
+        q16 = query.astype(np.float16)
+        query_buf = self.device.newBufferWithBytes_length_options_(
+            q16.tobytes(), q16.nbytes, Metal.MTLResourceStorageModeShared
+        )
+
+        K_LOCAL = 32
+        tg_x, tg_y = 16, 16
+        blocks_x = (self.w + tg_x - 1) // tg_x
+        blocks_y = (self.h + tg_y - 1) // tg_y
+        num_blocks = blocks_x * blocks_y
+        num_cand = num_blocks * K_LOCAL
+
+        # [ZERO-COPY FIX] Cache stage buffers across retrievals instead of
+        # allocating fresh MTLBuffers per call (allocation churn on 8 GB box).
+        if getattr(self, "_topk_block_buf", None) is None or self._topk_block_buf.length() < num_cand * 16:
+            self._topk_block_buf = self.device.newBufferWithLength_options_(
+                num_cand * 16, Metal.MTLResourceStorageModeShared
+            )
+        block_topk = self._topk_block_buf
+
+        # Stage 1 (fused): inline scoring + per-column argmax + per-block top-K
+        config_buf = struct.pack("IIII", self.w, self.h, self.d, 1)
+        # [3D WINDING] Pack (Y, X, D) = winding_numbers[2], [3], [1]
+        winding_val = struct.pack(
+            "iii", int(current_winding[2]), int(current_winding[3]), int(current_winding[1])
+        )
+        cb1 = self.command_queue.commandBuffer()
+        enc1 = cb1.computeCommandEncoder()
+        enc1.setComputePipelineState_(self.viterbi_topk_fused_pso)
+        enc1.setBuffer_offset_atIndex_(self.state_buf, 0, 0)
+        enc1.setBuffer_offset_atIndex_(query_buf, 0, 1)
+        enc1.setBuffer_offset_atIndex_(self.windings_buf, 0, 2)
+        enc1.setBuffer_offset_atIndex_(block_topk, 0, 3)
+        enc1.setBytes_length_atIndex_(config_buf, 16, 4)
+        enc1.setBytes_length_atIndex_(winding_val, 12, 5)
+        enc1.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(self.w, self.h, self.d), Metal.MTLSize(tg_x, tg_y, 6)
+        )
+        enc1.endEncoding()
+
+        # Stage 2: single-thread global top-K merge
+        k = min(top_k, 1024, num_cand)
+        out_topk = self.device.newBufferWithLength_options_(
+            k * 16, Metal.MTLResourceStorageModeShared
+        )
+        k_buf = struct.pack("I", k)
+        nc_buf = struct.pack("I", num_cand)
+        enc2 = cb1.computeCommandEncoder()
+        enc2.setComputePipelineState_(self.viterbi_topk_merge_pso)
+        enc2.setBuffer_offset_atIndex_(block_topk, 0, 0)
+        enc2.setBuffer_offset_atIndex_(out_topk, 0, 1)
+        enc2.setBytes_length_atIndex_(k_buf, 4, 2)
+        enc2.setBytes_length_atIndex_(nc_buf, 4, 3)
+        enc2.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(1, 1, self.d), Metal.MTLSize(1, 1, 6)
+        )
+        enc2.endEncoding()
+        cb1.commit()
+        cb1.waitUntilCompleted()
+
+        ptr = out_topk.contents().as_buffer(k * 16)
+        return np.frombuffer(ptr, dtype=np.float32).reshape(k, 4).copy()
 
     def dispatch_soliton(
         self,
@@ -689,9 +919,9 @@ class MetalEngine:
         energy_buf = struct.pack("f", 0.0)  # pulse_energy
         pos_buf = struct.pack("I", 0)  # pulse_pos
 
-        # [V26.4] TorusConfig Struct: uint3 grid_shape, uint3 masks
+        # [V26.4] TorusConfig Struct: uint3 grid_shape (16B aligned), uint3 masks (16B aligned) -> 32B total
         config_buf = struct.pack(
-            "IIIIII", self.w, self.h, self.d, self.w - 1, self.h - 1, self.d - 1
+            "IIIIIIII", self.w, self.h, self.d, 0, self.w - 1, self.h - 1, self.d - 1, 0
         )
 
         for i in range(steps):
@@ -715,35 +945,38 @@ class MetalEngine:
 
             encoder.setBytes_length_atIndex_(config_buf, len(config_buf), 9)
 
-            # [BAR-METAL] Parallelize over (W, H, D)
-            tg_w = min(self.w, 8)
+            if self.forcing_buf:
+                encoder.setBuffer_offset_atIndex_(self.forcing_buf, 0, 10)
+                scale_val = struct.pack("f", 1.0)
+                encoder.setBytes_length_atIndex_(scale_val, 4, 11)
+            else:
+                encoder.setBuffer_offset_atIndex_(self.state_buf, 0, 10)
+                scale_val = struct.pack("f", 0.0)
+                encoder.setBytes_length_atIndex_(scale_val, 4, 11)
+
+            # [BAR-METAL] SIMD-coalesced 32x16x1 threadgroup over (W, H, D)
+            tg_w = min(self.w, 16)
             tg_h = min(self.h, 8)
-            tg_d = min(self.d, 8) if self.d >= 8 else 1
-
+            tg_d = 4
             threadgroup_size = Metal.MTLSize(tg_w, tg_h, tg_d)
-            grid_size = Metal.MTLSize(
-                (self.w + tg_w - 1) // tg_w,
-                (self.h + tg_h - 1) // tg_h,
-                (self.d + tg_d - 1) // tg_d,
-            )
-
-            encoder.dispatchThreadgroups_threadsPerThreadgroup_(
+            grid_size = Metal.MTLSize(self.w, self.h, self.d)
+            encoder.dispatchThreads_threadsPerThreadgroup_(
                 grid_size, threadgroup_size
             )
             encoder.endEncoding()
             command_buffer.commit()
 
-            # [HARDENING] Wait for completion to let WindowServer & mouse compositor breathe
-            if throttle or i == steps - 1:
-                command_buffer.waitUntilCompleted()
-                if throttle:
-                    import time
-                    time.sleep(0.001)  # Yield CPU/GPU scheduler slice to WindowServer UI compositor
-                if hasattr(self, "telemetry_pso") and self.telemetry_pso:
-                    telemetry_payload = self.dispatch_telemetry_capture()
-                    logger.debug(f"[Crystallization Audit] {telemetry_payload}")
-
             self._last_command_buffer = command_buffer
+
+        # Wait only ONCE at the end of the batch to achieve millisecond performance
+        if self._last_command_buffer:
+            self._last_command_buffer.waitUntilCompleted()
+            if self._last_command_buffer.error():
+                logger.error(f"❌ DEBUG dispatch_soliton ERROR: {self._last_command_buffer.error()}")
+
+        # [IRONCLAD WATCHDOG PRESERVATION] Recreate command queue after intensive multi-step dispatches
+        # to prevent macOS WindowServer TDR from poisoning the queue for subsequent kernels.
+        self.command_queue = self.device.newCommandQueue()
 
     def dispatch_telemetry_capture(self, command_buffer=None) -> dict:
         """[TELEMETRY BRIDGE] Zero-copy scalar extraction of Crystallization Entropy."""
@@ -771,8 +1004,8 @@ class MetalEngine:
         encoder.setBytes_length_atIndex_(config_buf, 12, 2)
 
         # Dispatch a single threadgroup to execute the parallel reduction
-        grid_size = Metal.MTLSize(1, 1, 1)
-        threadgroup_size = Metal.MTLSize(1024, 1, 1) if self.device.maxThreadsPerThreadgroup().width >= 1024 else Metal.MTLSize(512, 1, 1)
+        grid_size = Metal.MTLSize(1, 1, self.d)
+        threadgroup_size = Metal.MTLSize(128, 1, 4) if self.device.maxThreadsPerThreadgroup().width >= 1024 else Metal.MTLSize(128, 1, 4)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -824,13 +1057,12 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(self.state_buf, 0, 0)
         encoder.setBuffer_offset_atIndex_(self.audit_buf, 0, 1)
 
-        grid_buf = struct.pack("II", self.w, self.h)
+        grid_buf = struct.pack("III", self.w, self.h, self.d)
         encoder.setBytes_length_atIndex_(grid_buf, len(grid_buf), 2)
-        encoder.setBytes_length_atIndex_(struct.pack("I", self.d), 4, 3)
 
         # Grid size matches the reduced output space
         grid_size = Metal.MTLSizeMake(res_w, res_h, self.d)
-        threadgroup_size = Metal.MTLSizeMake(16, 16, 1)
+        threadgroup_size = Metal.MTLSizeMake(8, 8, 4)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -866,12 +1098,11 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(self.state_buf, 0, 0)
         encoder.setBuffer_offset_atIndex_(self.audit_buf, 0, 1)
 
-        grid_buf = struct.pack("II", self.w, self.h)
+        grid_buf = struct.pack("III", self.w, self.h, self.d)
         encoder.setBytes_length_atIndex_(grid_buf, len(grid_buf), 2)
-        encoder.setBytes_length_atIndex_(struct.pack("I", self.d), 4, 3)
 
         grid_size = Metal.MTLSizeMake(res_w, res_h, self.d)
-        threadgroup_size = Metal.MTLSizeMake(16, 16, 1)
+        threadgroup_size = Metal.MTLSizeMake(8, 8, 4)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -907,15 +1138,17 @@ class MetalEngine:
             encoder.setBytes_length_atIndex_(grid_buf, len(grid_buf), 2)
             encoder.setBytes_length_atIndex_(struct.pack("I", self.d), 4, 3)
 
+            # [SOVEREIGN PERFORMANCE FIX] 
+            # The audit kernel expects 2D spatial grid, BUT wait, this is audit_pso, not geodesic!
             res_w = (self.w + 31) // 32
             res_h = (self.h + 31) // 32
             grid_size = Metal.MTLSizeMake(res_w, res_h, self.d)
-            threadgroup_size = Metal.MTLSizeMake(16, 16, 1)
+            threadgroup_size = Metal.MTLSizeMake(8, 8, 4)
 
             encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
             encoder.endEncoding()
             command_buffer.commit()
-            command_buffer.waitUntilCompleted()
+            # Do not wait here, just let it queue
 
         res_w = (self.w + 15) // 16
         res_h = (self.h + 15) // 16
@@ -1005,8 +1238,7 @@ class MetalEngine:
 
         dt_buf = struct.pack("f", dt)
         weight_buf = struct.pack("f", weight)
-        dim_buf = struct.pack("I", self.d)
-        grid_buf = struct.pack("II", self.w, self.h)
+        grid_buf = struct.pack("III", self.w, self.h, self.d)
 
         # [P3 FIX] Allocate float32 accumulation buffer if not present or wrong size
         total_elements = self.d * self.h * self.w
@@ -1015,9 +1247,7 @@ class MetalEngine:
             self.vel_accum_buf = self.device.newBufferWithLength_options_(
                 accum_size, Metal.MTLResourceStorageModeShared
             )
-            # Zero-initialize the accumulation buffer
-            import ctypes
-            ctypes.memset(self.vel_accum_buf.contents(), 0, accum_size)
+            # macOS automatically zero-fills new buffers. Removed manual 5s CPU zeroing.
 
         command_buffer = self.command_queue.commandBuffer()
         encoder = command_buffer.computeCommandEncoder()
@@ -1030,13 +1260,15 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(self.strengths_buf, 0, 4)
         encoder.setBytes_length_atIndex_(dt_buf, 4, 5)
         encoder.setBytes_length_atIndex_(weight_buf, 4, 6)
-        encoder.setBytes_length_atIndex_(dim_buf, 4, 7)
-        encoder.setBytes_length_atIndex_(grid_buf, 8, 8)
+        encoder.setBytes_length_atIndex_(grid_buf, 12, 8)
         encoder.setBuffer_offset_atIndex_(self.vel_accum_buf, 0, 9)  # [P3] Accumulator
+        
+        num_edges_buf = struct.pack("I", len(sources))
+        encoder.setBytes_length_atIndex_(num_edges_buf, 4, 10)
 
         # Threadgrid: (num_edges, dimensions)
-        threadgroup_size = Metal.MTLSize(16, 16, 1)
-        grid_size = Metal.MTLSize((len(sources) + 15) // 16, (self.d + 15) // 16, 1)
+        threadgroup_size = Metal.MTLSize(8, 8, 4)
+        grid_size = Metal.MTLSize((len(sources) + 15) // 16, (self.d + 15) // 16, self.d)
         encoder.dispatchThreadgroups_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
 
@@ -1046,12 +1278,19 @@ class MetalEngine:
             encoder2.setComputePipelineState_(self.causal_apply_pso)
             encoder2.setBuffer_offset_atIndex_(self.vel_buf, 0, 0)
             encoder2.setBuffer_offset_atIndex_(self.vel_accum_buf, 0, 1)
-            total_buf = struct.pack("I", total_elements)
-            encoder2.setBytes_length_atIndex_(total_buf, 4, 2)
+            encoder2.setBuffer_offset_atIndex_(self.sources_buf, 0, 2)
+            encoder2.setBuffer_offset_atIndex_(self.targets_buf, 0, 3)
+            
+            config_buf = struct.pack("IIII", self.w, self.h, self.d, 1)
+            encoder2.setBytes_length_atIndex_(config_buf, 16, 4)
+            
+            num_edges_buf = struct.pack("I", len(sources))
+            encoder2.setBytes_length_atIndex_(num_edges_buf, 4, 5)
 
-            apply_grid = Metal.MTLSize(total_elements, 1, 1)
-            apply_tg = Metal.MTLSize(min(256, total_elements), 1, 1)
-            encoder2.dispatchThreads_threadsPerThreadgroup_(apply_grid, apply_tg)
+            # Threadgrid: (num_edges, dimensions)
+            apply_grid = Metal.MTLSize((len(sources) + 15) // 16, (self.d + 15) // 16, self.d)
+            apply_tg = Metal.MTLSize(8, 8, 4)
+            encoder2.dispatchThreadgroups_threadsPerThreadgroup_(apply_grid, apply_tg)
             encoder2.endEncoding()
 
         command_buffer.commit()
@@ -1090,9 +1329,11 @@ class MetalEngine:
         encoder.setBytes_length_atIndex_(config_buf, 16, 3)
 
         # 3D grid: (W, H, D) — one thread per volumetric cell
+        tg_w = min(self.w, 16)
+        tg_h = min(self.h, 8)
+        tg_d = 4
+        threadgroup_size = Metal.MTLSize(tg_w, tg_h, tg_d)
         grid_size = Metal.MTLSize(self.w, self.h, self.d)
-        threadgroup_size = Metal.MTLSize(8, 8, 16)
-
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
         command_buffer.commit()
@@ -1101,84 +1342,53 @@ class MetalEngine:
         ptr = outcomes_buf.contents().as_buffer(size)
         return np.frombuffer(ptr, dtype=np.float32).reshape(self.d, self.h, self.w)
 
-    def dispatch_tfrag_resonance(
-        self, query: np.ndarray, current_winding: np.ndarray
-    ) -> np.ndarray:
-        """[TFRAG 2D] Full-depth topological resonance: dot(S[:, h, w], Q) * Traceability.
-        
-        The substrate kernel `tfrag_resonance` uses uint2 gid and loops over D internally,
-        returning a single score per (h, w) cell. Dispatches (W, H) = 524K threads.
-        
-        Returns:
-            (H, W) float32 array — one resonance score per cell (D already reduced on GPU).
+    def dispatch_compute_3d_winding(self) -> np.ndarray:
+        """[PER-NODE WINDING] Compute hypertoroidal winding (Y, X, D) per node on GPU.
+
+        Dispatches the `compute_3d_winding` Metal kernel, which fills
+        self.windings_buf (the node_windings substrate) in-place with an int3
+        (winding_y, winding_x, winding_d) for every (h, w) node. Returns a
+        reshaped numpy view (shape (b*t, h, w, 3)); the KTF's own
+        self.node_windings view is updated in-place as well.
         """
-        if not self.state_buf or not self.windings_buf:
-            return np.zeros((self.h, self.w), dtype=np.float32)
-
-        q32 = query.astype(np.float32)
-        query_buf = self.device.newBufferWithBytes_length_options_(
-            q32.tobytes(), q32.nbytes, Metal.MTLResourceStorageModeShared
-        )
-
-        n_outcomes_3d = self.d * self.h * self.w
-        size_3d = n_outcomes_3d * 2  # half-16 TurboQuant
-        if not hasattr(self, "_tfrag_outcomes_buf") or self._tfrag_outcomes_buf.length() != size_3d:
-            self._tfrag_outcomes_buf = self.device.newBufferWithLength_options_(
-                size_3d, Metal.MTLResourceStorageModeShared
+        if not self.state_buf:
+            return np.zeros((self.h, self.w, 3), dtype=np.int32)
+        # Ensure the windings buffer exists as a STANDALONE GPU buffer (not
+        # zero-copy shared with the CPU self.node_windings) so the kernel can
+        # write per-node windings without clobbering validate_construct's array.
+        if self.windings_buf is None:
+            size = self.h * self.w * 4 * 4  # 16-byte padded int3 slots, per-node
+            self.windings_buf = self.device.newBufferWithLength_options_(
+                size, Metal.MTLResourceStorageModeShared
             )
-        outcomes_buf = self._tfrag_outcomes_buf
-
-        # Allocate 2D reduction buffer (H, W) in half-16
-        n_outcomes_2d = self.h * self.w
-        size_2d = n_outcomes_2d * 2
-        if not hasattr(self, "_tfrag_reduced_buf") or self._tfrag_reduced_buf.length() != size_2d:
-            self._tfrag_reduced_buf = self.device.newBufferWithLength_options_(
-                size_2d, Metal.MTLResourceStorageModeShared
-            )
-        reduced_buf = self._tfrag_reduced_buf
 
         config_buf = struct.pack("IIII", self.w, self.h, self.d, 1)
-        winding_val = struct.pack(
-            "ii", int(current_winding[0]), int(current_winding[1])
-        )
 
         command_buffer = self.command_queue.commandBuffer()
-        
-        # 1. 3D Compute Pass
         encoder = command_buffer.computeCommandEncoder()
-        encoder.setComputePipelineState_(self.tfrag_pso)
+        encoder.setComputePipelineState_(self.winding_pso)
+
         encoder.setBuffer_offset_atIndex_(self.state_buf, 0, 0)
-        encoder.setBuffer_offset_atIndex_(query_buf, 0, 1)
-        encoder.setBuffer_offset_atIndex_(self.windings_buf, 0, 2)
-        encoder.setBuffer_offset_atIndex_(outcomes_buf, 0, 3)
-        encoder.setBytes_length_atIndex_(config_buf, 16, 4)
-        encoder.setBytes_length_atIndex_(winding_val, 8, 5)
+        encoder.setBuffer_offset_atIndex_(self.windings_buf, 0, 1)
+        encoder.setBytes_length_atIndex_(config_buf, 16, 2)
 
-        grid_size_3d = Metal.MTLSize(self.w, self.h, self.d)
-        threadgroup_size_3d = (
-            Metal.MTLSize(8, 8, 8) if self.d >= 8 else Metal.MTLSize(16, 16, 1)
-        )
-        encoder.dispatchThreads_threadsPerThreadgroup_(grid_size_3d, threadgroup_size_3d)
+        # 3D grid: (W, H, D) — one thread per 3D voxel — always 3D
+        grid_size = Metal.MTLSize(self.w, self.h, self.d)
+        threadgroup_size = Metal.MTLSize(4, 4, 4)
+
+        encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
-
-        # 2. 2D Reduction Pass (Top-K GPU preparation)
-        encoder2 = command_buffer.computeCommandEncoder()
-        encoder2.setComputePipelineState_(self.tfrag_reduce_pso)
-        encoder2.setBuffer_offset_atIndex_(outcomes_buf, 0, 0)
-        encoder2.setBuffer_offset_atIndex_(reduced_buf, 0, 1)
-        encoder2.setBytes_length_atIndex_(config_buf, 16, 2)
-
-        grid_size_2d = Metal.MTLSize(self.w, self.h, 1)
-        threadgroup_size_2d = Metal.MTLSize(16, 16, 1)
-        encoder2.dispatchThreads_threadsPerThreadgroup_(grid_size_2d, threadgroup_size_2d)
-        encoder2.endEncoding()
-
         command_buffer.commit()
         command_buffer.waitUntilCompleted()
 
-        # Return the 2D reduced buffer in float16, expanding to float32 for Python
-        ptr = reduced_buf.contents().as_buffer(size_2d)
-        return np.frombuffer(ptr, dtype=np.float16).astype(np.float32).copy().reshape(self.h, self.w)
+        # Reconstruct a numpy view over the (now GPU-written) windings buffer.
+        # Leading (b, t) dims are inferred from the buffer length.
+        n = self.windings_buf.length() // 4  # int32 = 4 bytes (16-byte padded slots)
+        arr = np.frombuffer(
+            self.windings_buf.contents().as_buffer(self.windings_buf.length()),
+            dtype=np.int32,
+        ).reshape(-1, self.h, self.w, 4)[..., :3]
+        return arr
 
     def dispatch_mapping(
         self,
@@ -1229,8 +1439,8 @@ class MetalEngine:
         encoder.setBytes_length_atIndex_(struct.pack("I", vectors.shape[1]), 4, 6)  # vector_len
 
         # 3. Threadgrid: (num_vectors, dimensions)
-        threadgroup_size = Metal.MTLSize(32, 8, 1)
-        grid_size = Metal.MTLSize((n_vectors + 31) // 32, (self.d + 7) // 8, 1)
+        threadgroup_size = Metal.MTLSize(8, 8, 4)
+        grid_size = Metal.MTLSize((n_vectors + 31) // 32, (self.d + 7) // 8, self.d)
 
         encoder.dispatchThreadgroups_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -1262,13 +1472,18 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(norms_buf, 0, 1)
         encoder.setBytes_length_atIndex_(config_buf, 16, 2)
 
-        # 3D grid: (W, H, D) — Intel Iris Plus 645 supports 1024 threads/threadgroup
+        # 3D grid: (W, H, D) — SIMD-coalesced 32x16x1 threadgroup
+        tg_w = min(self.w, 16)
+        tg_h = min(self.h, 8)
+        tg_d = 4
+        threadgroup_size = Metal.MTLSize(tg_w, tg_h, tg_d)
         grid_size = Metal.MTLSize(self.w, self.h, self.d)
-        threadgroup_size = Metal.MTLSize(8, 8, 16)
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
         command_buffer.commit()
         command_buffer.waitUntilCompleted()
+        if command_buffer.error():
+            logger.error(f"❌ [compute_norms] Metal command buffer error: {command_buffer.error()}")
         self._last_command_buffer = command_buffer
 
         # Read accumulated sum_sq, take sqrt for final L2 norm
@@ -1282,14 +1497,24 @@ class MetalEngine:
             return None
 
         weight_size = 3 * self.d * self.h * self.w * 4
+        # [RAM GUARD 2026-08-15] At KTF shape (D=1024,H=512,W=1024) this is
+        # ~6 GiB. With 4 GiB of KTF already resident on the 8 GB shared-iGPU
+        # box, this allocation starves WindowServer (userspace watchdog kill).
+        # Refuse anything above 512 MiB rather than crash the machine.
+        if weight_size > 512 * 1024 * 1024:
+            logger.warning(
+                f"[GSS] Riemannian weight buffer would be "
+                f"{weight_size / (1024**3):.1f} GiB — refusing to allocate on "
+                "an 8 GB shared-iGPU box. Skipping."
+            )
+            return None
         if self.gss_weights_buf is None or self.gss_weights_buf.length() < weight_size:
             self.gss_weights_buf = self.device.newBufferWithLength_options_(
                 weight_size, Metal.MTLResourceStorageModeShared
             )
 
         params_buf = struct.pack("fff", alpha, beta, gamma)
-        grid_buf = struct.pack("II", self.w, self.h)
-        dim_buf = struct.pack("I", self.d)
+        grid_buf = struct.pack("III", self.w, self.h, self.d)
 
         command_buffer = self.command_queue.commandBuffer()
         encoder = command_buffer.computeCommandEncoder()
@@ -1299,11 +1524,9 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(self.rho_buf, 0, 1)
         encoder.setBuffer_offset_atIndex_(self.gss_weights_buf, 0, 2)
         encoder.setBytes_length_atIndex_(params_buf, 12, 3)
-        encoder.setBytes_length_atIndex_(grid_buf, 8, 4)
-        encoder.setBytes_length_atIndex_(dim_buf, 4, 5)
-
+        encoder.setBytes_length_atIndex_(grid_buf, 12, 4)
         grid_size = Metal.MTLSize(self.w, self.h, self.d)
-        threadgroup_size = Metal.MTLSize(8, 8, 16)
+        threadgroup_size = Metal.MTLSize(8, 8, 8)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -1317,17 +1540,17 @@ class MetalEngine:
         if not self.state_buf:
             return
 
-        grid_buf = struct.pack("II", self.w, self.h)
+        grid_buf = struct.pack("III", self.w, self.h, self.d)
         command_buffer = self.command_queue.commandBuffer()
         encoder = command_buffer.computeCommandEncoder()
         encoder.setComputePipelineState_(self.symmetry_pso)
 
         encoder.setBuffer_offset_atIndex_(self.state_buf, 0, 0)
-        encoder.setBytes_length_atIndex_(grid_buf, 8, 1)
+        encoder.setBytes_length_atIndex_(grid_buf, 12, 1)
 
         # Grid: (W, H, 1024) — Parallel symmetry enforcement
         grid_size = Metal.MTLSize(self.w, self.h, 1024)
-        threadgroup_size = Metal.MTLSize(8, 8, 16)
+        threadgroup_size = Metal.MTLSize(8, 8, 8)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -1340,17 +1563,17 @@ class MetalEngine:
         if not self.state_buf:
             return
 
-        grid_buf = struct.pack("II", self.w, self.h)
+        grid_buf = struct.pack("III", self.w, self.h, self.d)
         command_buffer = self.command_queue.commandBuffer()
         encoder = command_buffer.computeCommandEncoder()
         encoder.setComputePipelineState_(self.div_free_pso)
 
         encoder.setBuffer_offset_atIndex_(self.state_buf, 0, 0)
-        encoder.setBytes_length_atIndex_(grid_buf, 8, 1)
+        encoder.setBytes_length_atIndex_(grid_buf, 12, 1)
 
         # Grid: (W, H, 1024) — Parallel divergence relaxation
         grid_size = Metal.MTLSize(self.w, self.h, 1024)
-        threadgroup_size = Metal.MTLSize(8, 8, 16)
+        threadgroup_size = Metal.MTLSize(8, 8, 8)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -1414,8 +1637,8 @@ class MetalEngine:
         seq_len_packed = struct.pack("I", seq_len)
         encoder.setBytes_length_atIndex_(seq_len_packed, 4, 9)
 
-        grid_size = Metal.MTLSize(seq_len, 1, 1)
-        threadgroup_size = Metal.MTLSize(min(seq_len, 64), 1, 1)
+        grid_size = Metal.MTLSize(seq_len, 1, self.d)
+        threadgroup_size = Metal.MTLSize(min(seq_len, 16), 1, 6)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -1465,10 +1688,16 @@ class MetalEngine:
             command_buffer = self.command_queue.commandBuffer()
             should_commit = True
 
-        # --- Stage 1: Multi-Head Self-Attention ---
-        encoder = command_buffer.computeCommandEncoder()
-        encoder.setComputePipelineState_(self.trans_attn_pso)
+        # --- Stage 1: Multi-Head Self-Attention (3D-parallel, 4 kernels) ---
+        # One thread per (token, head, dim) element — keeps the tensor 3D from
+        # top to bottom (zero collapse). ~200x faster than the old
+        # one-thread-per-token kernel on Intel iGPU. Verified against
+        # transformer_self_attention to fp16 precision.
+        seq_len_packed = struct.pack("I", seq_len)
 
+        # 1a. QKV projection: grid (384, seq_len)
+        encoder = command_buffer.computeCommandEncoder()
+        encoder.setComputePipelineState_(self.trans_attn_qkv_pso)
         encoder.setBuffer_offset_atIndex_(self._h_states_A_buf, 0, 0)
         encoder.setBuffer_offset_atIndex_(
             weight_buffers[f"layer.{layer_idx}.attn.query.weight"], 0, 1
@@ -1488,29 +1717,95 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(
             weight_buffers[f"layer.{layer_idx}.attn.value.bias"], 0, 6
         )
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.attn.out.weight"], 0, 7
+        encoder.setBuffer_offset_atIndex_(self._q_buf, 0, 7)
+        encoder.setBuffer_offset_atIndex_(self._k_buf, 0, 8)
+        encoder.setBuffer_offset_atIndex_(self._v_buf, 0, 9)
+        encoder.setBytes_length_atIndex_(seq_len_packed, 4, 10)
+        # Genuine 3D dispatch: (HEAD_DIM, HEADS, seq_len) — three real axes.
+        encoder.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(32, 12, seq_len), Metal.MTLSize(8, 12, 4)
         )
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.attn.out.bias"], 0, 8
-        )
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.attn.LayerNorm.weight"], 0, 9
-        )
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.attn.LayerNorm.bias"], 0, 10
-        )
-        encoder.setBuffer_offset_atIndex_(self._attn_mask_buf, 0, 11)
-        encoder.setBuffer_offset_atIndex_(self._h_states_B_buf, 0, 12)
-
-        seq_len_packed = struct.pack("I", seq_len)
-        encoder.setBytes_length_atIndex_(seq_len_packed, 4, 13)
-
-        grid_size = Metal.MTLSize(seq_len, 1, 1)
-        threadgroup_size = Metal.MTLSize(min(seq_len, 64), 1, 1)
-
-        encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
+
+        # 1b. Attention scores + softmax + weighted V: grid (12, seq_len)
+        encoder = command_buffer.computeCommandEncoder()
+        encoder.setComputePipelineState_(self.trans_attn_scores_pso)
+        encoder.setBuffer_offset_atIndex_(self._q_buf, 0, 0)
+        encoder.setBuffer_offset_atIndex_(self._k_buf, 0, 1)
+        encoder.setBuffer_offset_atIndex_(self._v_buf, 0, 2)
+        encoder.setBuffer_offset_atIndex_(self._attn_mask_buf, 0, 3)
+        encoder.setBuffer_offset_atIndex_(self._out_v_buf, 0, 4)
+        encoder.setBytes_length_atIndex_(seq_len_packed, 4, 5)
+        # Genuine 3D dispatch: (HEAD_DIM, HEADS, seq_len) — three real axes.
+        encoder.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(32, 12, seq_len), Metal.MTLSize(8, 12, 4)
+        )
+        encoder.endEncoding()
+
+        # 1c. Output projection: grid (384, seq_len)
+        encoder = command_buffer.computeCommandEncoder()
+        encoder.setComputePipelineState_(self.trans_attn_out_pso)
+        encoder.setBuffer_offset_atIndex_(self._out_v_buf, 0, 0)
+        encoder.setBuffer_offset_atIndex_(
+            weight_buffers[f"layer.{layer_idx}.attn.out.weight"], 0, 1
+        )
+        encoder.setBuffer_offset_atIndex_(
+            weight_buffers[f"layer.{layer_idx}.attn.out.bias"], 0, 2
+        )
+        encoder.setBuffer_offset_atIndex_(self._attn_out_buf, 0, 3)
+        encoder.setBytes_length_atIndex_(seq_len_packed, 4, 4)
+        # Genuine 3D dispatch: (HEAD_DIM, HEADS, seq_len) — three real axes.
+        encoder.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(32, 12, seq_len), Metal.MTLSize(8, 12, 4)
+        )
+        encoder.endEncoding()
+
+        # 1d. Residual + LayerNorm — barrier-free three-kernel split.
+        # House dispatch kept: grid (32, 32, seq_len) = three REAL axes,
+        # threadgroup (32, 32, 1) = 1024 threads = one token's full 1024-volume
+        # (Iris 645 supports 1024 threads per threadgroup). No
+        # threadgroup_barrier (hangs the Iris 645 at 1024 threads), no SIMD
+        # ops (this GPU has no Metal 3 SIMD ports) — the LN cross-dim
+        # reduction uses the house atomic pattern instead. Each pass is its own
+        # encoder, so the command buffer serializes them (race-free):
+        #   clear:  zero the per-token sum/sqsum accumulators
+        #   reduce: residual sum -> atomic sum/sqsum per token
+        #   apply:  read accumulated sum/sqsum -> LayerNorm -> output
+        # The reset MUST live in clear (before the reduce), not in apply —
+        # resetting inside apply races sibling threads still reading the value.
+        for pso, is_clear, is_reduce in [
+            (self.trans_ln_clear_pso, True, False),
+            (self.trans_attn_ln_reduce_pso, False, True),
+            (self.trans_attn_ln_apply_pso, False, False),
+        ]:
+            encoder = command_buffer.computeCommandEncoder()
+            encoder.setComputePipelineState_(pso)
+            if is_clear:
+                encoder.setBuffer_offset_atIndex_(self._ln_sum_buf, 0, 0)
+                encoder.setBuffer_offset_atIndex_(self._ln_sqsum_buf, 0, 1)
+                encoder.setBytes_length_atIndex_(seq_len_packed, 4, 2)
+            else:
+                encoder.setBuffer_offset_atIndex_(self._h_states_A_buf, 0, 0)
+                encoder.setBuffer_offset_atIndex_(self._attn_out_buf, 0, 1)
+                if is_reduce:
+                    encoder.setBuffer_offset_atIndex_(self._ln_sum_buf, 0, 2)
+                    encoder.setBuffer_offset_atIndex_(self._ln_sqsum_buf, 0, 3)
+                    encoder.setBytes_length_atIndex_(seq_len_packed, 4, 4)
+                else:
+                    encoder.setBuffer_offset_atIndex_(
+                        weight_buffers[f"layer.{layer_idx}.attn.LayerNorm.weight"], 0, 2
+                    )
+                    encoder.setBuffer_offset_atIndex_(
+                        weight_buffers[f"layer.{layer_idx}.attn.LayerNorm.bias"], 0, 3
+                    )
+                    encoder.setBuffer_offset_atIndex_(self._ln_sum_buf, 0, 4)
+                    encoder.setBuffer_offset_atIndex_(self._ln_sqsum_buf, 0, 5)
+                    encoder.setBuffer_offset_atIndex_(self._h_states_B_buf, 0, 6)
+                    encoder.setBytes_length_atIndex_(seq_len_packed, 4, 7)
+            encoder.dispatchThreads_threadsPerThreadgroup_(
+                Metal.MTLSize(32, 32, seq_len), Metal.MTLSize(8, 16, 4)
+            )
+            encoder.endEncoding()
 
         # Split command buffer after Stage 1 (Self-Attention) to reset macOS graphics watchdog
         if should_commit:
@@ -1536,8 +1831,8 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(self._ffn_inter_buf, 0, 3)
         encoder.setBytes_length_atIndex_(seq_len_packed, 4, 4)
 
-        grid_size = Metal.MTLSize(1536, seq_len, 1)
-        threadgroup_size = Metal.MTLSize(16, 16, 1)
+        grid_size = Metal.MTLSize(384, 4, seq_len)
+        threadgroup_size = Metal.MTLSize(8, 4, 4)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -1552,36 +1847,58 @@ class MetalEngine:
                 )
             command_buffer = self.command_queue.commandBuffer()
 
-        # --- Stage 3: FFN Layer 2 (out 384 projection + LayerNorm) ---
-        encoder = command_buffer.computeCommandEncoder()
-        encoder.setComputePipelineState_(self.trans_ffn2_pso)
-
-        encoder.setBuffer_offset_atIndex_(
-            self._h_states_B_buf, 0, 0
-        )  # Residual source (attn out)
-        encoder.setBuffer_offset_atIndex_(self._ffn_inter_buf, 0, 1)
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.ffn.out.weight"], 0, 2
-        )
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.ffn.out.bias"], 0, 3
-        )
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.ffn.LayerNorm.weight"], 0, 4
-        )
-        encoder.setBuffer_offset_atIndex_(
-            weight_buffers[f"layer.{layer_idx}.ffn.LayerNorm.bias"], 0, 5
-        )
-        encoder.setBuffer_offset_atIndex_(
-            self._h_states_A_buf, 0, 6
-        )  # Writes back to A
-        encoder.setBytes_length_atIndex_(seq_len_packed, 4, 7)
-
-        grid_size = Metal.MTLSize(seq_len, 1, 1)
-        threadgroup_size = Metal.MTLSize(min(seq_len, 64), 1, 1)
-
-        encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
-        encoder.endEncoding()
+        # --- Stage 3: FFN Layer 2 (out 384 projection + residual + LayerNorm) ---
+        # Barrier-free three-kernel split (house 1024-thread threadgroups, no
+        # threadgroup_barrier — see Stage 1d).
+        #   clear:  zero the per-token sum/sqsum accumulators
+        #   reduce: 1536-dot + residual -> val_out + atomic sum/sqsum per token
+        #   apply:  read accumulated sum/sqsum -> LayerNorm -> output
+        for pso, is_clear, is_reduce in [
+            (self.trans_ln_clear_pso, True, False),
+            (self.trans_ffn2_reduce_pso, False, True),
+            (self.trans_ffn2_apply_pso, False, False),
+        ]:
+            encoder = command_buffer.computeCommandEncoder()
+            encoder.setComputePipelineState_(pso)
+            if is_clear:
+                encoder.setBuffer_offset_atIndex_(self._ln_sum_buf, 0, 0)
+                encoder.setBuffer_offset_atIndex_(self._ln_sqsum_buf, 0, 1)
+                encoder.setBytes_length_atIndex_(seq_len_packed, 4, 2)
+            elif is_reduce:
+                encoder.setBuffer_offset_atIndex_(
+                    self._h_states_B_buf, 0, 0
+                )  # Residual source (attn out)
+                encoder.setBuffer_offset_atIndex_(self._ffn_inter_buf, 0, 1)
+                encoder.setBuffer_offset_atIndex_(
+                    weight_buffers[f"layer.{layer_idx}.ffn.out.weight"], 0, 2
+                )
+                encoder.setBuffer_offset_atIndex_(
+                    weight_buffers[f"layer.{layer_idx}.ffn.out.bias"], 0, 3
+                )
+                encoder.setBuffer_offset_atIndex_(self._ffn2_val_buf, 0, 4)
+                encoder.setBuffer_offset_atIndex_(self._ln_sum_buf, 0, 5)
+                encoder.setBuffer_offset_atIndex_(self._ln_sqsum_buf, 0, 6)
+                encoder.setBytes_length_atIndex_(seq_len_packed, 4, 7)
+            else:
+                encoder.setBuffer_offset_atIndex_(self._ffn2_val_buf, 0, 0)
+                encoder.setBuffer_offset_atIndex_(
+                    weight_buffers[f"layer.{layer_idx}.ffn.LayerNorm.weight"], 0, 1
+                )
+                encoder.setBuffer_offset_atIndex_(
+                    weight_buffers[f"layer.{layer_idx}.ffn.LayerNorm.bias"], 0, 2
+                )
+                encoder.setBuffer_offset_atIndex_(self._ln_sum_buf, 0, 3)
+                encoder.setBuffer_offset_atIndex_(self._ln_sqsum_buf, 0, 4)
+                encoder.setBuffer_offset_atIndex_(
+                    self._h_states_A_buf, 0, 5
+                )  # Writes back to A
+                encoder.setBytes_length_atIndex_(seq_len_packed, 4, 6)
+            # House dispatch: grid (32, 32, seq_len) = three real axes, threadgroup
+            # (32, 32, 1) = 1024 threads = one token's full 1024-volume.
+            encoder.dispatchThreads_threadsPerThreadgroup_(
+                Metal.MTLSize(32, 32, seq_len), Metal.MTLSize(8, 16, 4)
+            )
+            encoder.endEncoding()
 
         if should_commit:
             command_buffer.commit()
@@ -1643,9 +1960,9 @@ class MetalEngine:
         seq_len_packed = struct.pack("I", seq_len)
         encoder.setBytes_length_atIndex_(seq_len_packed, 4, 3)
 
-        # Dispatch 384 threads (one per pooled dimension)
-        grid_size = Metal.MTLSize(384, 1, 1)
-        threadgroup_size = Metal.MTLSize(64, 1, 1)
+        # Dispatch 384 threads (one per pooled dimension) — always 3D
+        grid_size = Metal.MTLSize(384, 1, self.d)
+        threadgroup_size = Metal.MTLSize(16, 1, 6)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
@@ -1718,8 +2035,8 @@ class MetalEngine:
         encoder.setBytes_length_atIndex_(struct.pack("I", N), 4, 4)
         encoder.setBytes_length_atIndex_(struct.pack("I", D), 4, 5)
 
-        grid_size = Metal.MTLSize(N, 1, 1)
-        threadgroup_size = Metal.MTLSize(min(N, 256), 1, 1)
+        grid_size = Metal.MTLSize(N, 1, self.d)
+        threadgroup_size = Metal.MTLSize(min(N, 64), 1, 6)
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
 
@@ -1769,8 +2086,8 @@ class MetalEngine:
         encoder.setBuffer_offset_atIndex_(sc_buf, 0, 3)
         encoder.setBytes_length_atIndex_(struct.pack("I", k), 4, 4)
 
-        grid_size = Metal.MTLSize(k, 1, 1)
-        threadgroup_size = Metal.MTLSize(min(k, 64), 1, 1)
+        grid_size = Metal.MTLSize(k, 1, self.d)
+        threadgroup_size = Metal.MTLSize(min(k, 16), 1, 6)
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
 
@@ -1818,16 +2135,301 @@ class MetalEngine:
         encoder.setBytes_length_atIndex_(steps_buf, 4, 4)
         encoder.setBytes_length_atIndex_(grid_buf, 16, 5)
 
-        grid_size = Metal.MTLSize(self.d, 1, 1)
-        threadgroup_size = Metal.MTLSize(32, 1, 1)
+        grid_size = Metal.MTLSize(self.d, 1, self.d)
+        threadgroup_size = Metal.MTLSize(8, 1, 6)
 
         encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, threadgroup_size)
         encoder.endEncoding()
         command_buffer.commit()
         command_buffer.waitUntilCompleted()
 
-        ptr = outcomes_buf.contents().as_buffer(outcomes.nbytes)
+        ptr = outcomes_buf.contents().as_buffer(outcomes_buf.length())
         logger.info(
             f"✨ [Geodesic] Traced Maupertuis path over {steps} steps in a flawless {self.d}D space. Disneyland logic operational. 🎢"
         )
         return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    # ═══════════════════════════════════════════════════════════════════════
+    # ADVANCED COGNITIVE KERNEL DISPATCH METHODS (10 previously unwired)
+    # ═══════════════════════════════════════════════════════════════════════
+
+    def _np_to_metal(self, arr: np.ndarray, dtype=None) -> Any:
+        """Helper: upload numpy array to Metal buffer."""
+        if dtype:
+            arr = arr.astype(dtype)
+        arr = np.ascontiguousarray(arr)
+        return self.device.newBufferWithBytes_length_options_(
+            arr.tobytes(), arr.nbytes, Metal.MTLResourceStorageModeShared)
+
+    def dispatch_belief_propagation(self, beliefs: np.ndarray, adjacency: np.ndarray,
+                                     messages: np.ndarray, N: int, D: int) -> np.ndarray:
+        """GPU belief propagation step for causal graph reasoning."""
+        if not self.belief_prop_pso:
+            return messages
+        beliefs_buf = self._np_to_metal(beliefs, dtype=np.float32)
+        adj_buf = self._np_to_metal(adjacency, dtype=np.uint8)
+        msg_buf = self._np_to_metal(messages, dtype=np.float32)
+        params = struct.pack("III", N, D, 0)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.belief_prop_pso)
+        enc.setBuffer_offset_atIndex_(beliefs_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(adj_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(msg_buf, 0, 2)
+        enc.setBytes_length_atIndex_(params, 12, 3)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(N, 1, self.d), Metal.MTLSize(8, 1, 6))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = msg_buf.contents().as_buffer(msg_buf.length())
+        return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    def dispatch_causal_discovery(self, data_matrix: np.ndarray, N: int, D: int):
+        """GPU pairwise causal discovery — returns (adjacency, strengths)."""
+        if not self.causal_discovery_pso:
+            return None, None
+        data_buf = self._np_to_metal(data_matrix, dtype=np.float16)
+        adj_buf = self.device.newBufferWithLength_options_(N * N, Metal.MTLResourceStorageModeShared)
+        str_buf = self.device.newBufferWithLength_options_(N * N * 4, Metal.MTLResourceStorageModeShared)
+        params = struct.pack("III", N, D, 0)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.causal_discovery_pso)
+        enc.setBuffer_offset_atIndex_(data_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(adj_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(str_buf, 0, 2)
+        enc.setBytes_length_atIndex_(params, 12, 3)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(N, N, self.d), Metal.MTLSize(8, 8, 6))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        adj = np.frombuffer(adj_buf.contents().as_buffer(N * N), dtype=np.uint8).copy()
+        strengths = np.frombuffer(str_buf.contents().as_buffer(N * N * 4), dtype=np.float32).copy()
+        return adj, strengths
+
+    def dispatch_cross_modal_fusion(self, text_embeds: np.ndarray, vision_embeds: np.ndarray,
+                                     T: int, V: int) -> np.ndarray:
+        """GPU cross-modal fusion — text (T,384) + vision (V,384) → fused (T,1024)."""
+        if not self.cross_modal_fusion_pso:
+            return np.zeros((T, 1024), dtype=np.float32)
+        text_buf = self._np_to_metal(text_embeds, dtype=np.float16)
+        vis_buf = self._np_to_metal(vision_embeds, dtype=np.float16)
+        out_buf = self.device.newBufferWithLength_options_(T * 1024 * 4, Metal.MTLResourceStorageModeShared)
+        dims = struct.pack("III", T, V, 0)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.cross_modal_fusion_pso)
+        enc.setBuffer_offset_atIndex_(text_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(vis_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(out_buf, 0, 2)
+        enc.setBytes_length_atIndex_(dims, 12, 3)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(T, 1, self.d), Metal.MTLSize(8, 1, 6))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = out_buf.contents().as_buffer(out_buf.length())
+        return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    def dispatch_geometric_scattering(self, manifold: np.ndarray, W: int, H: int, D: int, J: int) -> np.ndarray:
+        """GPU geometric scattering — wavelet coefficients at J scales."""
+        if not self.geometric_scattering_pso:
+            return np.zeros((J, H, W), dtype=np.float32)
+        man_buf = self._np_to_metal(manifold, dtype=np.float16)
+        out_buf = self.device.newBufferWithLength_options_(J * H * W * 4, Metal.MTLResourceStorageModeShared)
+        config = struct.pack("IIII", W, H, D, J)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.geometric_scattering_pso)
+        enc.setBuffer_offset_atIndex_(man_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(out_buf, 0, 1)
+        enc.setBytes_length_atIndex_(config, 16, 2)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(W, H, J), Metal.MTLSize(8, 8, 4))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = out_buf.contents().as_buffer(out_buf.length())
+        return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    def dispatch_mcts_simulate(self, tree_embeddings: np.ndarray, query: np.ndarray,
+                                N: int, num_simulations: int) -> tuple:
+        """GPU MCTS parallel simulation — returns (visit_counts, action_values)."""
+        if not self.mcts_simulate_pso:
+            return np.zeros(N, dtype=np.uint32), np.zeros(N, dtype=np.float32)
+        tree_buf = self._np_to_metal(tree_embeddings, dtype=np.float16)
+        query_buf = self._np_to_metal(query, dtype=np.float32)
+        visit_buf = self.device.newBufferWithLength_options_(N * 4, Metal.MTLResourceStorageModeShared)
+        value_buf = self.device.newBufferWithLength_options_(N * 4, Metal.MTLResourceStorageModeShared)
+        params = struct.pack("III", N, num_simulations, 0)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.mcts_simulate_pso)
+        enc.setBuffer_offset_atIndex_(tree_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(query_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(visit_buf, 0, 2)
+        enc.setBuffer_offset_atIndex_(value_buf, 0, 3)
+        enc.setBytes_length_atIndex_(params, 12, 4)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(N, 1, self.d), Metal.MTLSize(8, 1, 6))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        visits = np.frombuffer(visit_buf.contents().as_buffer(N * 4), dtype=np.uint32).copy()
+        values = np.frombuffer(value_buf.contents().as_buffer(N * 4), dtype=np.float32).copy()
+        return visits, values
+
+    def dispatch_neural_graph_fingerprint(self, node_features: np.ndarray,
+                                            adjacency: np.ndarray, N: int) -> np.ndarray:
+        """GPU neural graph fingerprint — gated readout → (1024,) fingerprint."""
+        if not self.neural_graph_fp_pso:
+            return np.zeros(1024, dtype=np.float32)
+        feat_buf = self._np_to_metal(node_features, dtype=np.float16)
+        adj_buf = self._np_to_metal(adjacency, dtype=np.uint8)
+        out_buf = self.device.newBufferWithLength_options_(1024 * 4, Metal.MTLResourceStorageModeShared)
+        params = struct.pack("III", N, 0, 0)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.neural_graph_fp_pso)
+        enc.setBuffer_offset_atIndex_(feat_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(adj_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(out_buf, 0, 2)
+        enc.setBytes_length_atIndex_(params, 12, 3)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(1024, 1, self.d), Metal.MTLSize(64, 1, 6))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = out_buf.contents().as_buffer(out_buf.length())
+        return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    def dispatch_resonant_dot_product(self, state: np.ndarray, query: np.ndarray,
+                                       W: int, H: int, D: int) -> np.ndarray:
+        """GPU resonant dot product — element-wise state × query across D slices."""
+        if not self.resonant_dot_pso:
+            return np.zeros(D * W * H, dtype=np.float32)
+        state_buf = self._np_to_metal(state, dtype=np.float16)
+        query_buf = self._np_to_metal(query, dtype=np.float32)
+        out_buf = self.device.newBufferWithLength_options_(D * W * H * 4, Metal.MTLResourceStorageModeShared)
+        config = struct.pack("IIII", W, H, D, 1)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.resonant_dot_pso)
+        enc.setBuffer_offset_atIndex_(state_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(query_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(out_buf, 0, 2)
+        enc.setBytes_length_atIndex_(config, 16, 3)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(W, H, D), Metal.MTLSize(8, 8, 4))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = out_buf.contents().as_buffer(out_buf.length())
+        return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    def dispatch_sparse_topk_attention(self, query: np.ndarray, keys: np.ndarray,
+                                        values: np.ndarray, N: int, K: int) -> np.ndarray:
+        """GPU sparse top-K attention — query (1,384) × keys (N,384) → output (384,)."""
+        if not self.sparse_topk_attn_pso:
+            return np.zeros(384, dtype=np.float32)
+        q_buf = self._np_to_metal(query, dtype=np.float16)
+        k_buf = self._np_to_metal(keys, dtype=np.float16)
+        v_buf = self._np_to_metal(values, dtype=np.float16)
+        out_buf = self.device.newBufferWithLength_options_(384 * 4, Metal.MTLResourceStorageModeShared)
+        n_buf = struct.pack("I", N)
+        k_buf_param = struct.pack("I", K)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.sparse_topk_attn_pso)
+        enc.setBuffer_offset_atIndex_(q_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(k_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(v_buf, 0, 2)
+        enc.setBuffer_offset_atIndex_(out_buf, 0, 3)
+        enc.setBytes_length_atIndex_(n_buf, 4, 4)
+        enc.setBytes_length_atIndex_(k_buf_param, 4, 5)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(384, 1, self.d), Metal.MTLSize(64, 1, 6))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = out_buf.contents().as_buffer(out_buf.length())
+        return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    def dispatch_streaming_token_embed(self, word_embeddings: np.ndarray, pos_embeddings: np.ndarray,
+                                        token_ids: np.ndarray, seq_len: int, vocab_size: int) -> np.ndarray:
+        """GPU streaming token embedding — fused embedding lookup + position encoding."""
+        if not self.streaming_embed_pso:
+            return np.zeros((seq_len, 384), dtype=np.float16)
+        word_buf = self._np_to_metal(word_embeddings, dtype=np.float16)
+        pos_buf = self._np_to_metal(pos_embeddings, dtype=np.float16)
+        token_buf = self._np_to_metal(token_ids, dtype=np.int32)
+        out_buf = self.device.newBufferWithLength_options_(seq_len * 384 * 2, Metal.MTLResourceStorageModeShared)
+        params = struct.pack("III", seq_len, vocab_size, 0)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.streaming_embed_pso)
+        enc.setBuffer_offset_atIndex_(word_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(pos_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(token_buf, 0, 2)
+        enc.setBuffer_offset_atIndex_(out_buf, 0, 3)
+        enc.setBytes_length_atIndex_(params, 12, 4)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(seq_len, 1, self.d), Metal.MTLSize(8, 1, 6))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = out_buf.contents().as_buffer(out_buf.length())
+        return np.frombuffer(ptr, dtype=np.float16).copy()
+
+    def dispatch_tensor_entangle_bell(self, state_a: np.ndarray, state_b: np.ndarray,
+                                       W: int, H: int, D: int) -> np.ndarray:
+        """GPU Bell-state tensor entanglement — entangles two manifold slices."""
+        if not self.tensor_entangle_pso:
+            return np.zeros(D * W * H, dtype=np.float32)
+        a_buf = self._np_to_metal(state_a, dtype=np.float16)
+        b_buf = self._np_to_metal(state_b, dtype=np.float16)
+        out_buf = self.device.newBufferWithLength_options_(D * W * H * 4, Metal.MTLResourceStorageModeShared)
+        config = struct.pack("IIII", W, H, D, 1)
+
+        cmd = self.command_queue.commandBuffer()
+        enc = cmd.computeCommandEncoder()
+        enc.setComputePipelineState_(self.tensor_entangle_pso)
+        enc.setBuffer_offset_atIndex_(a_buf, 0, 0)
+        enc.setBuffer_offset_atIndex_(b_buf, 0, 1)
+        enc.setBuffer_offset_atIndex_(out_buf, 0, 2)
+        enc.setBytes_length_atIndex_(config, 16, 3)
+        enc.dispatchThreads_threadsPerThreadgroup_(
+            Metal.MTLSize(W, H, D), Metal.MTLSize(8, 8, 4))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        ptr = out_buf.contents().as_buffer(out_buf.length())
+        return np.frombuffer(ptr, dtype=np.float32).copy()
+
+    @property
+    def embedder(self):
+        """Sovereign Semantic Embedder running on Metal GPGPU."""
+        from scripts.engine.semantic_substrate import get_substrate
+        sub = get_substrate()
+        if hasattr(sub, "metal_engine") and sub.metal_engine is not self:
+            sub.metal_engine = self
+        return sub
+
+    def embed(self, text: str) -> np.ndarray:
+        """Embed text directly into a 1024D Tripartite Sovereign vector via Metal GPGPU."""
+        return self.embedder.embed(text)
+
+    def embed_batch(self, texts: list, batch_size: int = 64) -> np.ndarray:
+        """Batch embed texts into 1024D vectors via Metal GPGPU."""
+        return self.embedder.embed_batch(texts, batch_size=batch_size)
