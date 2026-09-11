@@ -2102,6 +2102,7 @@ kernel void neural_graph_fingerprint(
     constant uint3& params                  [[buffer(3)]],  // (N, 0, 0) — always 3D
     uint3 gid [[thread_position_in_grid]]   // (x, y, z) — always 3D
 ) {
+    uint N = params.x;
     if (gid.x >= 1024 || N == 0) return;
     const uint dim = gid.x;
 
