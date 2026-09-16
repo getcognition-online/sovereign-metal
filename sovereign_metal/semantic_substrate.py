@@ -26,7 +26,7 @@ CPU → GPU handoff at the KTF injection boundary.
 Model Cache: models/sentence-transformers/
              (co-located with Vosk for project portability)
 
-Pioneer: Jamie Ramirez
+Pioneer: Jamie Nixx
 Architect: Antigravity
 Phase: XXXIII — Semantic Grounding
 """
